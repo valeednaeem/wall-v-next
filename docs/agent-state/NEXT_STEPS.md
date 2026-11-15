@@ -1,7 +1,7 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-15 (Phase 1 discovery APPROVED — `b155546` local; **Phase 2 Vapi Function Tools implemented locally, awaiting report review** — 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
+> **Last updated:** 2026-11-15 (Phase 2 APPROVED-with-conditions, committed `f7a4073`; runtime-verification gate + Phase 3 architecture proposal delivered — **Phase 3 blocked on both**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -46,24 +46,28 @@
   - Central registry `src/lib/vapi-tools/` — 3 read-only tools, strict Zod validation, JSON Schemas, default-deny, 8s timeout, sanitized errors/audit, A–J automation catalog with ~60 grounded opportunities, pure discovery ranking engine.
   - Per-`toolCallId` idempotency (stored-result replay on `VapiWebhookEvent.result`), fail-closed auth, rate limit, size/structural caps, HTTP 200 contract with `result` XOR `error`.
   - Consultant prompt `docs/vapi/business-consultant-prompt.md` + setup guide `docs/vapi/function-tools-setup.md` (tool JSON schemas, dashboard wiring, manual checklist).
-  - Tests: `vapi-function-tools.test.ts` (28) + `automation-discovery.test.ts` (27) + 1 misroute case → **17 suites / 259 tests**, tsc 0, lint 0. **Uncommitted; report delivered — STOPPED for review.**
-- [ ] **Phase 3 — signed call context, new/returning/logged-in identity, email verification** (NOT started — requires Phase 2 report approval).
+  - Tests: `vapi-function-tools.test.ts` (28) + `automation-discovery.test.ts` (27) + 1 misroute case → **17 suites / 259 tests**, tsc 0, lint 0. Committed locally as **`f7a4073`**. **Review: APPROVED as locally implemented/tested** with 4 conditions (saved Custom Credential; real-conversation test of all 3 tools; shared rate limiting before public rollout; proven call-context delivery) — see `docs/vapi/runtime-verification.md` §6.
+- [ ] **Phase 3 — signed call context, new/returning/logged-in identity, email verification** (NOT started — **GATED**: requires (a) runtime verification passed (`docs/vapi/runtime-verification.md`) and (b) explicit approval of `docs/vapi/phase3-call-context-architecture.md`).
 - [ ] **Phase 4 — requirements confirmation, ProjectRequest, first demo, confirmation email** (requires P3 approval).
 - [ ] **Phase 5 — authenticated demo approval, quotation, verified payment, project activation + timeline** (requires P4 approval).
 - [ ] **Phase 6 — CRM visibility, reliability, retries, audit, end-to-end regression** (requires P5 approval).
 
 ## Immediate next action (resume point)
 
-> **STOP POINT (2026-11-15): Phase 2 complete — report delivered, awaiting review + approval before Phase 3.** Local state: Phase 1 docs commit `b155546` + Phase 2 changes **uncommitted** (259 tests / 17 suites; tsc 0; lint 0). **No push, no deploy** (Phase 2 authorization forbids it — the earlier Stage 5 push authorization is superseded by the phase-gate until the user re-authorizes).
+> **STOP POINT (2026-11-15, post-review): Phase 2 approved-with-conditions and committed locally (`f7a4073`). Runtime verification BLOCKED on deployment-path decision; Phase 3 architecture proposal awaiting approval.** Local state: 2 commits ahead of `origin/master` (`b155546`, `f7a4073`), unpushed; 3 new docs uncommitted (committed with this checkpoint). **No push, no deploy.**
 
-1. **User reviews the Phase 2 report** against the approval checklist (§6 of the authorization) → explicit approval required before Phase 3.
-2. **On approval:** commit Phase 2 locally (source + tests + `docs/vapi/` + agent-state docs), then start Phase 3 (signed call context + identity + email verification).
-3. **Vapi dashboard (manual, user):** create the 3 Function tools per `docs/vapi/function-tools-setup.md` (Server URL `https://www.wall-v.com/api/vapi/tools`, JSON schemas, `X-Vapi-Secret` header credential), paste `docs/vapi/business-consultant-prompt.md` into the assistant, add tools to the assistant, then run the manual verification checklist (real test call — the Dashboard Test panel sends raw params, so a 400 there is expected).
-4. **Vapi E2E (follow-up):** webhook transcript persistence check + `duration` semantics (unchanged from before).
-5. **Deployment check:** rate limiting on Vercel (store is process-local → per-instance protection only; assess before public rollout — no unapproved dependency).
+1. **User chooses the deployment path** for runtime verification — **Option A** local tunnel (recommended, within restrictions), **Option B** one-time master push (explicit authorization required), or **Option C** `deploy/pre-vapi` preview push (re-approval required). Details: `docs/vapi/runtime-verification.md` §0.
+2. **Vapi Dashboard (manual, user):** Custom Credential (Bearer, header `X-Vapi-Secret`, Bearer prefix OFF) attached to all 3 saved Function Tools; server URL = chosen base + `/api/vapi/tools`; schemas + prompt from `docs/vapi/function-tools-setup.md` / `docs/vapi/business-consultant-prompt.md` — steps in `runtime-verification.md` §1.
+3. **Real conversation test** T1–T5 + webhook-log evidence + auth matrix + duplicate-delivery check → fill the results worksheet (`runtime-verification.md` §7). Dashboard Test panel is NOT valid evidence.
+4. **User reviews `docs/vapi/phase3-call-context-architecture.md`** (8-point call-context design) → explicit approval required before any Phase 3 code.
+5. **On both clearances:** begin Phase 3 (registration/identity/verification only — scope lock in the architecture doc §"Phase 3 scope lock").
+6. **Rate limiting:** decision pending — `docs/agent-state/RATE-LIMIT-ASSESSMENT.md` (Upstash adapter behind `checkRateLimit`, no dep added yet); required before public rollout, planned Phase 6 or earlier with explicit dependency approval.
+7. **Vapi E2E (follow-up):** webhook transcript persistence check + `duration` semantics (unchanged from before).
 
 ## Blockers / manual steps pending
 
-- **NOT TESTED:** Vapi E2E voice in production (user's browser/mic — Stage 5 retest requested after deploy; cannot be done headlessly).
-- **NOT TESTED:** rate limiting in the actual deployment environment (unit-tested only).
+- **BLOCKER (runtime verification):** production `https://www.wall-v.com/api/vapi/tools` → **404** (Phase 2 not deployed; push forbidden). Awaiting user's deployment-path choice (tunnel / push / preview) — `docs/vapi/runtime-verification.md` §0.
+- **BLOCKER (Phase 3):** architecture proposal `docs/vapi/phase3-call-context-architecture.md` awaiting explicit approval + runtime verification pass.
+- **NOT TESTED:** Vapi E2E voice in production (user's browser/mic — Stage 5 retest requested after deploy; cannot be done headlessly) — also covers the T1–T5 real tool-call script.
+- **NOT TESTED:** rate limiting in the actual deployment environment (unit-tested only; process-local store = per-instance only on Vercel — see `RATE-LIMIT-ASSESSMENT.md`).
 - **DEFERRED (own controlled step):** production DB seed (`npm run seed:ai-tools`) — requires DB backup + URI preflight first: the seed `$set`-overwrites admin edits to categories/tags/providers/plans (tool records themselves are `$setOnInsert`-safe). No local `.env`/`MONGODB_URI`.
