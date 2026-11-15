@@ -1,7 +1,7 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-15 (Option A tunnel verification executed — HTTP level ALL PASS; SDK 3.1.0 variableValues confirmed; DB isolation fix; Phase 3's 8 requirements addressed — **conversation T1–T5 + explicit Phase 3 implementation approval still pending**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
+> **Last updated:** 2026-11-15 (review round 3: HTTP-level accepted; **spoken T1–T5 + T6 static-precedence probe = outstanding gate**; Phase 3 architecture conditionally approved, coding NOT authorized; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -54,13 +54,14 @@
 
 ## Immediate next action (resume point)
 
-> **STOP POINT (2026-11-15, Option A executed):** Phase 2 approved-with-conditions + **HTTP-level tunnel verification ALL PASS** (auth/idempotency/contract/3 tools — `runtime-verification.md` §8); Phase 3 architecture conditionally approved, all 8 verification requirements addressed (SDK 3.1.0 confirmed). Local state: unpushed local commits + this checkpoint's `mongodb.ts` isolation fix; dev server + tunnel running for the conversation test. **No push, no deploy.**
+> **STOP POINT (2026-11-15, after spoken-test prep):** HTTP-level verification passed (acknowledged in review); **spoken T1–T5 + T6 static-precedence probe outstanding** — these, plus evidence review, gate runtime sign-off. Approval boundaries (review 2026-11-15): Phase 2 implementation accepted for local verification; Phase 2 runtime HTTP-passed/spoken-outstanding; Phase 3 architecture **conditionally approved**; **Phase 3 coding NOT authorized**; push/deploy/production-DB NOT authorized. Local state: unpushed local commits (`b51ba52` latest); dev server + cloudflared tunnel running. **No push, no deploy.**
 
-1. **Vapi Dashboard (manual, user) — while the local dev server + tunnel are running:** Custom Credential (Bearer, header `X-Vapi-Secret`, Bearer prefix OFF — **token value: read `VAPI_WEBHOOK_SECRET` from `.env.local` yourself, never chat**) attached to all 3 saved Function Tools; Server URL = current tunnel URL + `/api/vapi/tools`; schemas + prompt from `docs/vapi/function-tools-setup.md` / `docs/vapi/business-consultant-prompt.md` — steps in `runtime-verification.md` §1. (If the tunnel restarted, regenerate: `cloudflared tunnel --url http://localhost:3000 --no-autoupdate`.)
-2. **Spoken conversation test T1–T5** from the local site (fill `NEXT_PUBLIC_VAPI_PUBLIC_KEY` + `VAPI_ASSISTANT_ID` in `.env.local` first) + Vapi webhook-log evidence (§3) + restore tool URLs to production after testing (§7 restore-after-test). Dashboard Test panel is NOT valid evidence.
-3. **User reviews the updated `docs/vapi/phase3-call-context-architecture.md`** — conditional approval given; 8 requirements verified/addressed → **explicit implementation approval required before any Phase 3 code**.
-4. **On approval:** begin Phase 3 (registration/identity/verification only — scope lock in the architecture doc).
-5. **Rate limiting:** planning accepted, implementation NOT authorized — `docs/agent-state/RATE-LIMIT-ASSESSMENT.md`; final recommendation + rollout cost due before public rollout.
+1. **Vapi Dashboard (manual, user) — tunnel is up; URL: see session chat / regenerate with `cloudflared tunnel --url http://localhost:3000 --no-autoupdate` and copy the printed `https://*.trycloudflare.com` address** (ephemeral, never committed). Order per review: (1) Custom Credential — token = `VAPI_WEBHOOK_SECRET` **read from `.env.local` yourself, never chat** (Bearer, header `X-Vapi-Secret`, Bearer prefix OFF); (2) three saved Function Tools with schemas from `function-tools-setup.md`, credential attached to each; (3) tool Server URL = tunnel URL + `/api/vapi/tools`; (4) consultant prompt pasted on the assistant + tools attached + tool calls enabled; also fill `NEXT_PUBLIC_VAPI_PUBLIC_KEY` + `VAPI_ASSISTANT_ID` in `.env.local` for the widget.
+2. **Spoken tests T1–T5** (acceptance table `runtime-verification.md` §2) + **T6 static-precedence probe** (§8.1 — required for architecture sign-off) + optional T7 regulated refusal; capture evidence with the §2 template (no credentials/PII/binding codes).
+3. **Vapi server logs** — confirm tool-call events + webhook deliveries (§3), cross-check against local `[Vapi Tools]` audit lines (I can read the dev console on request).
+4. **Restore** tool Server URLs to production `https://www.wall-v.com/api/vapi/tools` after testing (§7 restore-after-test).
+5. **Report results here** → review → next narrowly scoped Phase 3 authorization prompt. **Phase 3 coding waits for that explicit authorization.**
+6. **Rate limiting:** prioritized pre-rollout (reconfirmed) — Upstash adapter behind `checkRateLimit`; **cost & usage review required before implementation**; dependency still unauthorized (`RATE-LIMIT-ASSESSMENT.md`).
 
 ## Blockers / manual steps pending
 

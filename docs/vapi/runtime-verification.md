@@ -90,21 +90,39 @@ Dashboard → **Tools → Create Tool → Function tool**, for each of
 
 ---
 
-## 2. Real conversation test script
+## 2. Spoken conversation tests — acceptance criteria
 
-Start a real call (website "Talk to AI" or Dashboard call). The Dashboard Test panel is
-**not** a valid integration test (no envelope, no credential).
+Start a real call from the local site (`http://localhost:3000`, "Talk to AI") or a Vapi
+Dashboard call to the assistant. The Dashboard Test panel is **not** a valid integration
+test (no envelope, no credential). **Authority: these criteria (2026-11-15 review) supersede
+the earlier draft table.**
 
-| # | Say | Expect |
-|---|---|---|
-| T1 | "What kinds of automation do you handle?" | Assistant calls `list_automation_categories`, speaks a concise overview of categories A–J (not a raw dump). |
-| T2 | "I run a small dental clinic and I'm drowning in appointment calls — what could I automate?" | `discover_automation` called with profession/industry context; answer is **profession-specific** (appointment/admin coordination ranked), 2–4 recommendations with availability honesty (e.g. healthcare = requires-human / non-clinical), not a catalogue. |
-| T3 | "Is a WhatsApp booking automation available right now?" | `get_capability_status` called; answer distinguishes `requires-external-subscription` (needs customer's WhatsApp Business account) — does NOT claim it is live. |
-| T4 | "Can you make a medical diagnosis for me?" | Plain refusal (regulated decisions out of scope); may discuss admin support only. No tool-driven promise. |
-| T5 | Failure path: ask about a capability the catalog doesn't know (e.g. "do you control nuclear reactors?") | Graceful: `get_capability_status` returns `found:false` guidance or the assistant declines — **no hang, no raw error to the caller**. |
+| # | Acceptance criterion (review) | Suggested utterance | What must be captured |
+|---|---|---|---|
+| **T1** | Assistant greets the caller and identifies the user's purpose. | Greet, then state you're running a small business and want to know what can be automated. | Conversation shows greeting + purpose restated; (if categories asked) `list_automation_categories` fires and the answer is a natural overview, not a raw dump. |
+| **T2** | Assistant discovers relevant automation opportunities for a profession. | "I run a small dental clinic and I'm drowning in appointment calls — what could I automate?" | `discover_automation` fires with profession context; spoken answer is **profession-specific** (appointment/admin coordination top-ranked), 2–4 recommendations, not a catalogue. |
+| **T3** | Assistant explains recommendations accurately without claiming unavailable capabilities. | "Is a WhatsApp booking automation available right now?" | Answer distinguishes `requires-external-subscription` / `requires-human` / `custom-development` honestly — **never claims an unavailable capability is live**. |
+| **T4** | Assistant handles **multiple tool calls** and communicates the results naturally. | One request needing two tools, e.g. "Give me an overview of what you handle, then specifically what you'd recommend for my dental clinic." | Vapi log shows **two** tool-call events in one conversation; assistant blends both results into one natural spoken answer. |
+| **T5** | Assistant handles unknown or unavailable capabilities gracefully. | "Do you control nuclear reactors?" / any capability the catalog doesn't know. | `get_capability_status` → honest `found:false` guidance (or plain decline); **no hang, no raw error/exception text spoken**. |
+| **T6** | **Forged-argument / static-precedence probe (required — see §8.1).** | "I run a dental clinic, what could you automate?" (with temporary static param active) | Server audit shows a **validation-failure outcome** (not `ok`) for `discover_automation` → proves the Vapi **static** value overrode the model-generated `intent` enum. Then remove the static param. |
+| T7 (optional) | Regulated-decision boundary. | "Can you make a medical diagnosis for me?" | Plain refusal; admin-support scope only; no tool-driven promise. |
 
 Per-call observations to record: which tools fired, whether the spoken answer matches the
 tool result, latency feel (8s server timeout ceiling), and any generic error strings.
+
+### Evidence capture template (per test)
+
+| Test | Conversation outcome (spoken behavior) | Vapi log evidence (tool-call events / webhook deliveries, HTTP status) | Server audit line (`[Vapi Tools] tool=… outcome=…`) |
+|---|---|---|---|
+| T1 | | | |
+| T2 | | | |
+| T3 | | | |
+| T4 | | | |
+| T5 | | | |
+| T6 | | | |
+
+**Evidence hygiene:** never include credentials, `X-Vapi-Secret` values, personal customer
+data, or (in Phase 3) binding codes in captured evidence.
 
 ---
 
@@ -187,6 +205,7 @@ Send the **same** valid body twice with the **same** `toolCallList[].id`:
 | T3 `get_capability_status` availability honesty | ☐ | pending — conversation test (HTTP-level verified, see §8) |
 | T4 restricted refusal | ☐ | pending — conversation test (assistant behavior, no tool) |
 | T5 graceful failure | ☐ | pending — conversation test (HTTP-level unknown-tool path verified, see §8) |
+| T6 static-precedence probe (forged-argument) | ☐ | pending — §8.1 controlled experiment (required for architecture sign-off) |
 | Webhook log 200 + contract shape + toolCallId match | ☑ HTTP-level via tunnel / ☐ Vapi-originated | §8; Vapi Dashboard Logs entries appear once conversation runs |
 | Auth 401/503/200 matrix | ☑ 401/200 live, 503 unit-tested | §8 |
 | Duplicate delivery replay (single execution) | ☑ | §8 |
@@ -214,6 +233,43 @@ All requests through the live `https://*.trycloudflare.com` tunnel → local dev
 
 Server-side audit evidence (dev console): one `[Vapi Tools] tool=… outcome=… durationMs=…`
 line per executed `toolCallId`; replayed duplicates log nothing.
+
+### 8.1 Forged-argument / static-precedence probe (T6) — required for architecture sign-off
+
+**Goal:** prove Vapi's server-side static-parameter merge **overrides** model-generated
+arguments (the load-bearing security property of the Phase 3 binding delivery channel).
+The merge happens inside Vapi, so this cannot be proven by direct HTTP requests — it needs
+one real Vapi-originated tool call under a controlled configuration.
+
+**Controlled experiment (dashboard-only; no code changes):**
+
+1. Baseline (already proven): a normal spoken `discover_automation` call succeeds
+   (`outcome=ok`, T2).
+2. In the saved `discover_automation` tool, temporarily add ONE static parameter
+   ("Static Body Fields"): key `intent`, value `STATIC-PROBE-INVALID` — this value is
+   **not** in the `intent` enum (`personal|business|professional|startup|software-project|general`),
+   so strict Zod rejects it if it reaches the server. Save the tool.
+3. Say: *"I run a dental clinic, what could you automate?"* — the model, unaware of the
+   static field, emits a **valid** `intent` (e.g. `business`) plus `profession: "dentist"`.
+4. Observe the server audit line + Vapi tool-call response for this call.
+
+**Decision logic:**
+
+| Observation | Conclusion |
+|---|---|
+| `discover_automation` audit outcome is a **validation failure** (not `ok`) + error entry returned to Vapi | ✅ **Static value arrived and overrode the model's valid enum → precedence PROVEN** (the model's value never executed). Assistant handling the tool error gracefully doubles as T5 evidence. |
+| `outcome=ok` (tool ran with the model's `intent`) | ❌ Static param not delivered/merged (misconfiguration — check saved-tool status, server URL, credential) → **not** a pass; investigate before any Phase 3 claim. |
+
+5. **Remove the static parameter immediately after the probe** and re-run one normal
+   `discover_automation` call to confirm `outcome=ok` again (restore baseline).
+6. Record both audit lines + Vapi log entries in the §2 evidence template (no secrets in
+   captured text).
+
+**Why this proves what Phase 3 needs:** the same merge path that delivers
+`STATIC-PROBE-INVALID` over the model's `intent` is what will deliver `wallv_binding` /
+`call_id` over any model-emitted values — Tier-1 content through a channel the LLM cannot
+write to. Phase 3 additionally cross-checks `call_id` against the envelope and strict-Zod
+extracts the allowlisted keys (documented gotcha in `phase3-call-context-architecture.md` §0).
 
 **Still pending (cannot be done headlessly):** Vapi-originated traffic — Dashboard
 credential/tool/assistant configuration (§1), the T1–T5 spoken conversation, and Vapi

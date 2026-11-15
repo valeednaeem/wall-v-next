@@ -1,7 +1,7 @@
 # Wall-V — Agent Project State (Authoritative Checkpoint)
 
-> **Last updated:** 2026-11-15 (Option A runtime verification executed)
-> **Session context:** Voice-to-project recovery brief — Phase 1 APPROVED; **Phase 2 APPROVED-with-conditions, locally implemented/tested AND tunnel-verified at HTTP level (Option A authorized + executed)**; Vapi-originated conversation tests (T1–T5) pending user dashboard steps; Phase 3 architecture conditionally approved with 8 verification requirements (all addressed, SDK 3.1.0 confirmed) — Phase 3 coding still gated on conversation-test pass + explicit approval.
+> **Last updated:** 2026-11-15 (review round 3)
+> **Session context:** Voice-to-project recovery brief — Phase 1 APPROVED; Phase 2 implementation accepted for local verification; **HTTP-level runtime verification PASSED (acknowledged); spoken T1–T5 + T6 static-precedence probe outstanding**; Phase 3 architecture conditionally approved (8 requirements addressed, SDK 3.1.0 confirmed) but **Phase 3 coding NOT authorized**; push/deploy/production-DB not authorized. Rate limiting: Upstash prioritized pre-rollout, cost/usage review required before implementation.
 > **Domain:** https://www.wall-v.com
 
 ## 1. Project Snapshot

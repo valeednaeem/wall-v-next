@@ -3,6 +3,11 @@
 > **Status:** investigation complete; **no dependency added** (per authorization). Decision
 > required before public rollout. Companion to the limitation noted in
 > `docs/vapi/function-tools-setup.md` §7.
+> **2026-11-15 reconfirmation (Phase 2 review follow-up):** shared rate limiting is
+> **prioritized before public rollout** — the process-local limiter is explicitly not
+> accepted as cross-instance protection on Vercel. Keep the Upstash adapter design behind
+> the existing `checkRateLimit` interface; **a cost and usage review is required before any
+> implementation**, and the dependency remains unauthorized until then.
 
 ## 1. Investigation result: no shared solution exists today
 
