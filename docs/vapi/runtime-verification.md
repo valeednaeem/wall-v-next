@@ -27,6 +27,19 @@ instructions point at the production URL. Choose one path:
 Option A verifies the identical code path (same build, same env contract) without touching
 production. Option B is needed eventually anyway before real visitors can use the tools.
 
+> **STATUS 2026-11-15: OPTION A APPROVED AND EXECUTED.** Local Next.js dev server +
+> Cloudflare `cloudflared` quick tunnel (temporary HTTPS, `--url http://localhost:3000`,
+> route path `/api/vapi/tools` preserved). Tunnel URLs are ephemeral and **never recorded
+> in this repo** — regenerate per session: start `npm run dev`, then
+> `cloudflared tunnel --url http://localhost:3000 --no-autoupdate`, copy the printed
+> `https://*.trycloudflare.com` URL. Local environment: `.env.local` (gitignored) with a
+> locally generated `VAPI_WEBHOOK_SECRET` — **read the value from that file yourself** to
+> create the Vapi Custom Credential; it is never displayed in chat/docs/commits.
+> **DB isolation fix:** `src/lib/mongodb.ts` now honors `MONGODB_DB_NAME` (default
+> unchanged = `wallvnext`) — local testing uses `wallv_vapi_test` on the local mongod,
+> never production Atlas. Inert SMTP placeholders configured (Phase 2 sends no email;
+> Phase 3 verification testing needs a real test mailbox).
+
 ---
 
 ## 1. Vapi Dashboard configuration (manual, by you)
@@ -166,17 +179,55 @@ Send the **same** valid body twice with the **same** `toolCallList[].id`:
 
 | Check | Result | Evidence (log id / screenshot / date) |
 |---|---|---|
-| Deployment path chosen (A tunnel / B push / C preview) | ☐ | |
-| Credential created + attached to 3 tools | ☐ | |
-| Prompt + tools attached to assistant | ☐ | |
-| T1 `list_automation_categories` real call | ☐ | |
-| T2 `discover_automation` profession-specific | ☐ | |
-| T3 `get_capability_status` availability honesty | ☐ | |
-| T4 restricted refusal | ☐ | |
-| T5 graceful failure | ☐ | |
-| Webhook log 200 + contract shape + toolCallId match | ☐ | |
-| Auth 401/503/200 matrix | ☐ | |
-| Duplicate delivery replay (single execution) | ☐ | |
+| Deployment path chosen (A tunnel / B push / C preview) | ☑ **A** | Local dev server + cloudflared quick tunnel, 2026-11-15 (URL ephemeral, not recorded) |
+| Credential created + attached to 3 tools | ☐ | pending — user manual step §1.1 (secret read from `.env.local` directly) |
+| Prompt + tools attached to assistant | ☐ | pending — user manual step §1.2–1.3 |
+| T1 `list_automation_categories` real call | ☐ | pending — conversation test (HTTP-level call verified, see §8) |
+| T2 `discover_automation` profession-specific | ☐ | pending — conversation test (HTTP-level: dentist → Appointment Booking / Healthcare coordination top-ranked, see §8) |
+| T3 `get_capability_status` availability honesty | ☐ | pending — conversation test (HTTP-level verified, see §8) |
+| T4 restricted refusal | ☐ | pending — conversation test (assistant behavior, no tool) |
+| T5 graceful failure | ☐ | pending — conversation test (HTTP-level unknown-tool path verified, see §8) |
+| Webhook log 200 + contract shape + toolCallId match | ☑ HTTP-level via tunnel / ☐ Vapi-originated | §8; Vapi Dashboard Logs entries appear once conversation runs |
+| Auth 401/503/200 matrix | ☑ 401/200 live, 503 unit-tested | §8 |
+| Duplicate delivery replay (single execution) | ☑ | §8 |
+
+## 8. Executed local-tunnel verification results (2026-11-15, Option A)
+
+All requests through the live `https://*.trycloudflare.com` tunnel → local dev server →
+`POST /api/vapi/tools`, secret read from `.env.local` at runtime (never displayed).
+
+| Test | Expect | Result |
+|---|---|---|
+| Missing `X-Vapi-Secret` | 401 | ✅ 401 `{"error":"Unauthorized Vapi webhook request."}` |
+| Wrong secret | 401 | ✅ 401 same body |
+| Correct secret + valid envelope | 200 + `{results}` | ✅ 200 |
+| `toolCallId` correlation | echo request ids | ✅ `tv-001`/`tv-002`/`tv-003`/`tv-004`/`tv-005` all matched |
+| Flat-string `result`, `result` XOR `error` | true | ✅ `contract_ok=True flat_string_result=True xor_error=True` |
+| Multi-tool-call request (2 calls, 1 request) | 2 entries | ✅ both correlated with correct tool names |
+| Unknown tool name | 200 + `error` entry | ✅ `{"error":"Unknown tool."}` — no crash |
+| Duplicate delivery (same `toolCallId` twice) | identical stored result, **no re-execution** | ✅ byte-identical body; **exactly 1** `vapiwebhookevents` row per id in `wallv_vapi_test`; **no second** `[Vapi Tools]` audit line |
+| `list_automation_categories` | categories A–J | ✅ 10 categories returned |
+| `discover_automation` (dentist, appointment calls/no-shows) | profession-specific ranking | ✅ 5 recs; #1 Appointment Booking (`custom-development`), #2 Healthcare: Appointment & Admin Coordination (`requires-human`) — honest availability |
+| `get_capability_status` (unknown capability) | honest `found:false` guidance | ✅ |
+| Secret leakage in response bodies | none | ✅ `secret_leaked_in_body=False` |
+| DB isolation | dedicated test DB only | ✅ rows in `wallv_vapi_test` (local mongod); `wallvnext` tool rows = 0; production Atlas untouched; 5 stray rows from the pre-fix run deleted |
+
+Server-side audit evidence (dev console): one `[Vapi Tools] tool=… outcome=… durationMs=…`
+line per executed `toolCallId`; replayed duplicates log nothing.
+
+**Still pending (cannot be done headlessly):** Vapi-originated traffic — Dashboard
+credential/tool/assistant configuration (§1), the T1–T5 spoken conversation, and Vapi
+Dashboard webhook-log entries (§3). The Dashboard Test panel remains invalid as evidence.
+
+**Restore-after-test (required):** after the conversation tests, re-point all three Vapi
+Function Tools' Server URL back to the production value
+`https://www.wall-v.com/api/vapi/tools` (final configuration once Phase 2 is deployed),
+detach the temporary tunnel credential if a separate one was created, and stop the local
+dev server + tunnel. Record the final dashboard state here:
+
+- Final tool server URLs: ☐ `https://www.wall-v.com/api/vapi/tools` (post-deploy) — confirmed on: ________
+- Temporary credential detached/reused: ☐
+- Tunnel stopped: ☐
 
 **Sign-off:** runtime verification complete only when every row is checked with evidence.
 Until then Phase 2 remains "implemented + locally tested" — **not** production-verified, and

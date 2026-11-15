@@ -60,7 +60,9 @@ export async function connectToDatabase(): Promise<typeof mongoose> {
   if (!cached.promise) {
     const opts = {
       bufferCommands: false,
-      dbName: "wallvnext",
+      // Dedicated DB override for isolated local testing (e.g. runtime
+      // verification). Unset = wallvnext, preserving production behavior.
+      dbName: process.env.MONGODB_DB_NAME || "wallvnext",
     };
 
     cached.promise = connectWithRetry(MONGODB_URI, opts);

@@ -1,7 +1,7 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-15 (Phase 2 APPROVED-with-conditions, committed `f7a4073`; runtime-verification gate + Phase 3 architecture proposal delivered — **Phase 3 blocked on both**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
+> **Last updated:** 2026-11-15 (Option A tunnel verification executed — HTTP level ALL PASS; SDK 3.1.0 variableValues confirmed; DB isolation fix; Phase 3's 8 requirements addressed — **conversation T1–T5 + explicit Phase 3 implementation approval still pending**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -54,20 +54,19 @@
 
 ## Immediate next action (resume point)
 
-> **STOP POINT (2026-11-15, post-review): Phase 2 approved-with-conditions and committed locally (`f7a4073`). Runtime verification BLOCKED on deployment-path decision; Phase 3 architecture proposal awaiting approval.** Local state: 2 commits ahead of `origin/master` (`b155546`, `f7a4073`), unpushed; 3 new docs uncommitted (committed with this checkpoint). **No push, no deploy.**
+> **STOP POINT (2026-11-15, Option A executed):** Phase 2 approved-with-conditions + **HTTP-level tunnel verification ALL PASS** (auth/idempotency/contract/3 tools — `runtime-verification.md` §8); Phase 3 architecture conditionally approved, all 8 verification requirements addressed (SDK 3.1.0 confirmed). Local state: unpushed local commits + this checkpoint's `mongodb.ts` isolation fix; dev server + tunnel running for the conversation test. **No push, no deploy.**
 
-1. **User chooses the deployment path** for runtime verification — **Option A** local tunnel (recommended, within restrictions), **Option B** one-time master push (explicit authorization required), or **Option C** `deploy/pre-vapi` preview push (re-approval required). Details: `docs/vapi/runtime-verification.md` §0.
-2. **Vapi Dashboard (manual, user):** Custom Credential (Bearer, header `X-Vapi-Secret`, Bearer prefix OFF) attached to all 3 saved Function Tools; server URL = chosen base + `/api/vapi/tools`; schemas + prompt from `docs/vapi/function-tools-setup.md` / `docs/vapi/business-consultant-prompt.md` — steps in `runtime-verification.md` §1.
-3. **Real conversation test** T1–T5 + webhook-log evidence + auth matrix + duplicate-delivery check → fill the results worksheet (`runtime-verification.md` §7). Dashboard Test panel is NOT valid evidence.
-4. **User reviews `docs/vapi/phase3-call-context-architecture.md`** (8-point call-context design) → explicit approval required before any Phase 3 code.
-5. **On both clearances:** begin Phase 3 (registration/identity/verification only — scope lock in the architecture doc §"Phase 3 scope lock").
-6. **Rate limiting:** decision pending — `docs/agent-state/RATE-LIMIT-ASSESSMENT.md` (Upstash adapter behind `checkRateLimit`, no dep added yet); required before public rollout, planned Phase 6 or earlier with explicit dependency approval.
-7. **Vapi E2E (follow-up):** webhook transcript persistence check + `duration` semantics (unchanged from before).
+1. **Vapi Dashboard (manual, user) — while the local dev server + tunnel are running:** Custom Credential (Bearer, header `X-Vapi-Secret`, Bearer prefix OFF — **token value: read `VAPI_WEBHOOK_SECRET` from `.env.local` yourself, never chat**) attached to all 3 saved Function Tools; Server URL = current tunnel URL + `/api/vapi/tools`; schemas + prompt from `docs/vapi/function-tools-setup.md` / `docs/vapi/business-consultant-prompt.md` — steps in `runtime-verification.md` §1. (If the tunnel restarted, regenerate: `cloudflared tunnel --url http://localhost:3000 --no-autoupdate`.)
+2. **Spoken conversation test T1–T5** from the local site (fill `NEXT_PUBLIC_VAPI_PUBLIC_KEY` + `VAPI_ASSISTANT_ID` in `.env.local` first) + Vapi webhook-log evidence (§3) + restore tool URLs to production after testing (§7 restore-after-test). Dashboard Test panel is NOT valid evidence.
+3. **User reviews the updated `docs/vapi/phase3-call-context-architecture.md`** — conditional approval given; 8 requirements verified/addressed → **explicit implementation approval required before any Phase 3 code**.
+4. **On approval:** begin Phase 3 (registration/identity/verification only — scope lock in the architecture doc).
+5. **Rate limiting:** planning accepted, implementation NOT authorized — `docs/agent-state/RATE-LIMIT-ASSESSMENT.md`; final recommendation + rollout cost due before public rollout.
 
 ## Blockers / manual steps pending
 
-- **BLOCKER (runtime verification):** production `https://www.wall-v.com/api/vapi/tools` → **404** (Phase 2 not deployed; push forbidden). Awaiting user's deployment-path choice (tunnel / push / preview) — `docs/vapi/runtime-verification.md` §0.
-- **BLOCKER (Phase 3):** architecture proposal `docs/vapi/phase3-call-context-architecture.md` awaiting explicit approval + runtime verification pass.
-- **NOT TESTED:** Vapi E2E voice in production (user's browser/mic — Stage 5 retest requested after deploy; cannot be done headlessly) — also covers the T1–T5 real tool-call script.
+- **RESOLVED:** deployment-path blocker → **Option A local tunnel executed** (HTTP-level verification complete, `runtime-verification.md` §8).
+- **PENDING (user, manual):** Vapi Dashboard configuration at tunnel URL (credential, 3 tools, prompt, assistant) + spoken T1–T5 conversation + Vapi webhook-log evidence + restore tool URLs to production — worksheet `runtime-verification.md` §7.
+- **PENDING (user):** explicit Phase 3 implementation approval on the updated `docs/vapi/phase3-call-context-architecture.md` (conditional design approval given; 8 requirements addressed).
+- **NOT TESTED:** Vapi-originated traffic end-to-end (needs conversation; cannot be done headlessly).
 - **NOT TESTED:** rate limiting in the actual deployment environment (unit-tested only; process-local store = per-instance only on Vercel — see `RATE-LIMIT-ASSESSMENT.md`).
 - **DEFERRED (own controlled step):** production DB seed (`npm run seed:ai-tools`) — requires DB backup + URI preflight first: the seed `$set`-overwrites admin edits to categories/tags/providers/plans (tool records themselves are `$setOnInsert`-safe). No local `.env`/`MONGODB_URI`.
