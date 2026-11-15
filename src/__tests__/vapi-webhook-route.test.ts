@@ -278,6 +278,39 @@ describe("POST /api/webhooks/vapi — persistence", () => {
     expect(findOneMock).not.toHaveBeenCalled();
     expect(findOneAndUpdateMock).not.toHaveBeenCalled();
   });
+
+  it("answers a misrouted tool-calls delivery with per-call error entries (never executes tools)", async () => {
+    const res = (await POST(
+      makeRequest({
+        message: {
+          type: "tool-calls",
+          call: { id: "call-misroute" },
+          toolCallList: [
+            { id: "tc-1", type: "function", function: { name: "discover_automation", arguments: {} } },
+            { id: "tc-2", type: "function", function: { name: "list_automation_categories", arguments: {} } },
+          ],
+        },
+      })
+    )) as unknown as WebhookResponse;
+
+    // Vapi contract: HTTP 200, one entry per toolCallId, flat-string error.
+    expect(res.status).toBe(200);
+    const results = res.body.results as Array<Record<string, unknown>>;
+    expect(Array.isArray(results)).toBe(true);
+    expect(results).toHaveLength(2);
+    expect(results.map((r) => r.toolCallId).sort()).toEqual(["tc-1", "tc-2"]);
+    for (const entry of results) {
+      expect(typeof entry.error).toBe("string");
+      expect(entry.result).toBeUndefined();
+      expect(String(entry.error)).toContain("/api/vapi/tools");
+    }
+
+    // Defensive branch only: no Conversation or event persistence, no tool execution.
+    expect(findOneMock).not.toHaveBeenCalled();
+    expect(findOneAndUpdateMock).not.toHaveBeenCalled();
+    expect(eventCreateMock).not.toHaveBeenCalled();
+    expect(eventStore.size).toBe(0);
+  });
 });
 
 // ─── Idempotency and retries ────────────────────────────────────────────────

@@ -10,6 +10,7 @@ import {
   authenticateVapiWebhook,
   validateVapiWebhookBody,
   extractVapiCallEvent,
+  extractVapiToolCalls,
   buildVapiEventKey,
   MAX_VAPI_WEBHOOK_BYTES,
 } from "@/lib/vapi-webhook";
@@ -121,6 +122,32 @@ export async function POST(request: Request) {
     }
 
     const eventKey = buildVapiEventKey(event.callId, event.type);
+
+    // Defensive: Function tools must target /api/vapi/tools (see that route's
+    // architecture decision). If a `tool-calls` delivery reaches this
+    // end-of-call endpoint anyway, answer with contract-compliant per-call
+    // error entries — Vapi requires `{ results: [...] }` with HTTP 200 for
+    // tool-calls and would otherwise report "no result returned".
+    if (event.type === "tool-calls") {
+      const toolExtraction = extractVapiToolCalls(rawBody);
+      if (toolExtraction.ok) {
+        console.warn(
+          `[Vapi Webhook] Misrouted tool-calls delivery (${eventKey}) — answering with configuration errors`
+        );
+        return NextResponse.json(
+          {
+            results: toolExtraction.entries.map((entry) => ({
+              name: entry.name,
+              toolCallId: entry.id,
+              error:
+                "This tool is not configured on this endpoint. Point the tool's Server URL at /api/vapi/tools.",
+            })),
+          },
+          { headers }
+        );
+      }
+      // Malformed tool-calls payload falls through to the generic ack below.
+    }
 
     // Transient events (assistant-request, status-update, ...) are acknowledged
     // without persistence — only the end-of-call report carries durable content.

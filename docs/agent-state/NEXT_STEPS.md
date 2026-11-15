@@ -1,7 +1,7 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-15 (Stages 1–4 complete AND pushed — `origin/master` at `13c6a9a`, Vercel Production deployed & live-verified with provider=Vapi; Stage 5 live-call CSP/error fix complete locally, commit+push pending)
+> **Last updated:** 2026-11-15 (Phase 1 discovery APPROVED — `b155546` local; **Phase 2 Vapi Function Tools implemented locally, awaiting report review** — 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -38,15 +38,29 @@
 - [x] P9. **CRITICAL recovery brief — public Talk to Agent provider routing:** `InlineVoicePanel` provider-routed (Vapi path via `useVapi`, no Dograh init when Vapi selected), `VapiWidget` shows the exact required not-configured error instead of silently disappearing + surfaces `startCall` errors, `/api/settings/public` adds `vapi.assistantIdConfigured`/`vapi.configured`, `VAPI_NOT_CONFIGURED_MESSAGE` constant, dashboard labels **Dograh Voice Agent**/**Vapi Voice Agent** + no-auto-fallback copy + **Validate Configuration** button — commit `64df936`, 15 new tests (**186 total / 14 suites**), tsc 0 / lint 0 / build exit 0. **Pushed & deployed** (`64df936`+`13c6a9a` → Vercel Production; live-verified `provider:"vapi"`, `configured:true`, webhook 401).
 - [x] P10. **Stage 5 — live "Talk to AI" error fix:** CSP `connect-src`/`script-src` gained the Vapi call path (`https://api.vapi.ai`, `c.daily.co`/`*.daily.co`, `wss://*.daily.co`, Daily base domains, `*.ingest.sentry.io`) + new `worker-src 'self' blob:` / `media-src 'self' blob: mediastream:` (previously ALL missing → browser blocked call creation + Daily bundle); `extractVapiErrorMessage()` handles the SDK's plain-object error payloads (was `instanceof Error` only → generic message); invalid `assistantOverrides.systemPrompt` removed (not in SDK `AssistantOverrides`; hint now says configure it on the Vapi assistant) — new `vapi-live-call-fix.test.ts` (17 tests, **203 total / 15 suites**), tsc 0 / lint 0 / build 0. **Commit + push pending.**
 
+## Priority 5 — Voice-to-project recovery brief (phase-gated; each phase needs approval)
+
+- [x] **Phase 1 — Discovery & recovery** (4 subagent audits + spot-verification): Dograh workflow NOT deleted — business logic recovered and mapped; architecture confirmed (`ProjectRequest` = requirements SoT, `Conversation` = voice context, `Project(status:"demo")` + `Preview` = first demo, reuse quotation/payment/lifecycle/stage-generation, no duplicate systems, Dograh stays fallback, Sept design untouched) — report `docs/agent-state/PHASE1-VOICE-TO-PROJECT-RECOVERY.md`, commit `b155546`. **APPROVED by user.**
+- [x] **Phase 2 — Vapi Function Tools + AI Business Consultant** (authorized, implemented, verified locally):
+  - Dedicated Function Tool endpoint `POST /api/vapi/tools` (architecture decision documented; separate from `/api/webhooks/vapi` which got a defensive misrouted-`tool-calls` branch).
+  - Central registry `src/lib/vapi-tools/` — 3 read-only tools, strict Zod validation, JSON Schemas, default-deny, 8s timeout, sanitized errors/audit, A–J automation catalog with ~60 grounded opportunities, pure discovery ranking engine.
+  - Per-`toolCallId` idempotency (stored-result replay on `VapiWebhookEvent.result`), fail-closed auth, rate limit, size/structural caps, HTTP 200 contract with `result` XOR `error`.
+  - Consultant prompt `docs/vapi/business-consultant-prompt.md` + setup guide `docs/vapi/function-tools-setup.md` (tool JSON schemas, dashboard wiring, manual checklist).
+  - Tests: `vapi-function-tools.test.ts` (28) + `automation-discovery.test.ts` (27) + 1 misroute case → **17 suites / 259 tests**, tsc 0, lint 0. **Uncommitted; report delivered — STOPPED for review.**
+- [ ] **Phase 3 — signed call context, new/returning/logged-in identity, email verification** (NOT started — requires Phase 2 report approval).
+- [ ] **Phase 4 — requirements confirmation, ProjectRequest, first demo, confirmation email** (requires P3 approval).
+- [ ] **Phase 5 — authenticated demo approval, quotation, verified payment, project activation + timeline** (requires P4 approval).
+- [ ] **Phase 6 — CRM visibility, reliability, retries, audit, end-to-end regression** (requires P5 approval).
+
 ## Immediate next action (resume point)
 
-> **STOP POINT (2026-11-15):** Stage 5 fix complete + verified locally (203 tests / 15 suites; tsc 0; lint 0; build 0) — **commit + push pending** (deploy cycle for this fix authorized by the user). Stage 4 already pushed & deployed; production provider = **Vapi** (user-switched, Dograh retained).
+> **STOP POINT (2026-11-15): Phase 2 complete — report delivered, awaiting review + approval before Phase 3.** Local state: Phase 1 docs commit `b155546` + Phase 2 changes **uncommitted** (259 tests / 17 suites; tsc 0; lint 0). **No push, no deploy** (Phase 2 authorization forbids it — the earlier Stage 5 push authorization is superseded by the phase-gate until the user re-authorizes).
 
-1. **Commit Stage 5:** `next.config.ts` (CSP Vapi/Daily), `src/hooks/useVapi.ts` (`extractVapiErrorMessage` + drop invalid `systemPrompt` override), `vapi-widget.tsx` / `inline-voice-panel.tsx` (catch handlers), `dashboard/settings/page.tsx` (hint), new `src/__tests__/vapi-live-call-fix.test.ts`, agent-state docs.
-2. **Push to `master`** → auto-deploys Vercel (authorized for this fix). Verify live: `curl -I https://www.wall-v.com` → CSP must contain `api.vapi.ai` + `*.daily.co` + `worker-src`.
-3. **User retest:** hard-refresh (or incognito to bust cached JS), click **Talk to AI**, allow microphone — expect mic prompt + connected call. If an error still appears, request the DevTools console text (CSP "Refused to connect…" lines would name any remaining missing host).
-4. **Vapi E2E (follow-up):** confirm the webhook persists a real transcript end-to-end (browser Web SDK; no phone number). Credential = Header Name `X-Vapi-Secret`, **Bearer prefix OFF**, token = `VAPI_WEBHOOK_SECRET`; server URL `https://www.wall-v.com/api/webhooks/vapi`. Verify `duration` semantics.
-5. **Deployment check:** rate limiting on Vercel (store is process-local → per-instance protection only).
+1. **User reviews the Phase 2 report** against the approval checklist (§6 of the authorization) → explicit approval required before Phase 3.
+2. **On approval:** commit Phase 2 locally (source + tests + `docs/vapi/` + agent-state docs), then start Phase 3 (signed call context + identity + email verification).
+3. **Vapi dashboard (manual, user):** create the 3 Function tools per `docs/vapi/function-tools-setup.md` (Server URL `https://www.wall-v.com/api/vapi/tools`, JSON schemas, `X-Vapi-Secret` header credential), paste `docs/vapi/business-consultant-prompt.md` into the assistant, add tools to the assistant, then run the manual verification checklist (real test call — the Dashboard Test panel sends raw params, so a 400 there is expected).
+4. **Vapi E2E (follow-up):** webhook transcript persistence check + `duration` semantics (unchanged from before).
+5. **Deployment check:** rate limiting on Vercel (store is process-local → per-instance protection only; assess before public rollout — no unapproved dependency).
 
 ## Blockers / manual steps pending
 

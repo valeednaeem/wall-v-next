@@ -8,6 +8,8 @@ export interface IVapiWebhookEvent extends Document {
   type: string;
   status: VapiWebhookEventStatus;
   error?: string;
+  /** Tool executions: the stored flat-string result/error for replay on duplicate delivery. */
+  result?: string;
   processedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -35,6 +37,7 @@ const VapiWebhookEventSchema = new Schema<IVapiWebhookEvent>(
       index: true,
     },
     error: { type: String, maxlength: 500 },
+    result: { type: String, maxlength: 8000 },
     processedAt: Date,
   },
   { timestamps: true }
