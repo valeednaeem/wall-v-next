@@ -1,7 +1,7 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-16 (**spoken T1–T5 + T6 probe ALL PASS — runtime verification complete**; awaiting user Phase 2 runtime sign-off + separate Phase 3 authorization; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
+> **Last updated:** 2026-11-16 (**Phase 2 runtime sign-off GRANTED by user**; Phase 3 Authorization Gate executed — planning deliverables written (`docs/vapi/phase3-{implementation-plan,security-review,test-plan}.md`); **Phase 3 coding NOT authorized — STOPPED awaiting explicit coding approval**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -48,25 +48,25 @@
   - Consultant prompt `docs/vapi/business-consultant-prompt.md` + setup guide `docs/vapi/function-tools-setup.md` (tool JSON schemas, dashboard wiring, manual checklist).
   - Tests: `vapi-function-tools.test.ts` (28) + `automation-discovery.test.ts` (27) + 1 misroute case → **17 suites / 259 tests**, tsc 0, lint 0. Committed locally as **`f7a4073`**. **Review: APPROVED as locally implemented/tested** with 4 conditions (saved Custom Credential; real-conversation test of all 3 tools; shared rate limiting before public rollout; proven call-context delivery) — see `docs/vapi/runtime-verification.md` §6.
   - **Runtime verification COMPLETE (2026-11-16):** HTTP-level (§8) + **spoken T1–T5 all pass** + **T6 forged-argument probe PASS** (8/8 `outcome=validation_error` → static-over-model precedence proven; `outcome=ok` never occurred) + t6b re-baseline `outcome=ok`. Evidence: `runtime-verification.md` §2 (7 rows with call ids) + §7 worksheet fully checked. Restoration verified: 3 tool URLs = `https://www.wall-v.com/api/vapi/tools`, test assistant webhook restored, probe removed (`staticParams=0`), original `VAPI_ASSISTANT_ID` restored, tunnel stopped, production assistant untouched. **Conditions (1) + (2) satisfied; (3) shared rate limiting and (4) Phase 3 signed call-context remain open by design.**
-- [ ] **Phase 3 — signed call context, new/returning/logged-in identity, email verification** (NOT started — **GATED**: runtime-verification condition **(a) now SATISFIED**; still requires (b) explicit approval of `docs/vapi/phase3-call-context-architecture.md` **and** the Phase 3 coding authorization prompt).
+- [~] **Phase 3 — signed call context, new/returning/logged-in identity, email verification** (**PLANNING COMPLETE, coding BLOCKED by gate**): architecture approved in design (8 requirements, T6 satisfied runtime merge-precedence); planning deliverables produced 2026-11-16 under the Authorization Gate — `docs/vapi/phase3-implementation-plan.md` (files, endpoints, states, indexes, email flow, rollback, stages S1–S6, Q1–Q7), `phase3-security-review.md` (13 threat areas, assumptions A1–A9, pre-existing W1–W7), `phase3-test-plan.md` (all 18 required tests mapped + regression + approval-gated runtime R1–R5). **Waits for the user's separate explicit coding authorization.**
 - [ ] **Phase 4 — requirements confirmation, ProjectRequest, first demo, confirmation email** (requires P3 approval).
 - [ ] **Phase 5 — authenticated demo approval, quotation, verified payment, project activation + timeline** (requires P4 approval).
 - [ ] **Phase 6 — CRM visibility, reliability, retries, audit, end-to-end regression** (requires P5 approval).
 
 ## Immediate next action (resume point)
 
-> **STOP POINT (2026-11-16, after spoken runtime verification):** T1–T5 + T6 probe ALL PASS, evidence recorded in `runtime-verification.md` §2/§7/§8.1, restoration verified, tunnel stopped. Approval boundaries: Phase 2 runtime verification **complete — awaiting user cross-check + Phase 2 runtime sign-off**; Phase 3 architecture **conditionally approved**; **Phase 3 coding NOT authorized**; push/deploy/production-DB NOT authorized. Local state: unpushed local commits + this checkpoint's doc edits. **No push, no deploy.**
+> **STOP POINT (2026-11-16, Phase 3 Authorization Gate):** Phase 2 runtime sign-off **granted** (user cross-check accepted all 7 tests + restoration; local sign-off only, not production-deployment approval; boundary noted — T6 ≠ identity/session-binding proof). Phase 3 **planning-only** gate executed: three deliverables written + agent-state docs updated; **no application code, no DB records, no Vapi config, no dependencies**. Approval boundaries now: Phase 2 runtime **signed off**; Phase 3 planning **authorized (done)**; **Phase 3 coding NOT authorized**; push/deploy/production-DB NOT authorized. **No push, no deploy.**
 
-1. **User cross-checks the spoken-test report** (T1–T6 evidence table + restoration confirmation) against expected security behavior → grants **Phase 2 runtime sign-off**.
-2. **User issues the next narrowly scoped Phase 3 authorization prompt** (approval of `docs/vapi/phase3-call-context-architecture.md` + coding authorization). **Phase 3 coding waits for that explicit authorization — do not start it.**
-3. **Rate limiting:** prioritized pre-rollout (reconfirmed) — Upstash adapter behind `checkRateLimit`; **cost & usage review required before implementation**; dependency still unauthorized (`RATE-LIMIT-ASSESSMENT.md`).
-4. (Existing manual/deferred items unchanged — see Blockers below.)
+1. **User reviews the three Phase 3 planning deliverables** (`phase3-implementation-plan.md`, `phase3-security-review.md`, `phase3-test-plan.md`) + answers open questions Q1–Q7 → issues a **separate explicit Phase 3 coding authorization**. **Phase 3 coding waits for that authorization — do not start it.**
+2. **Rate limiting:** prioritized pre-rollout (reconfirmed) — Upstash adapter behind `checkRateLimit`; **cost & usage review required before implementation**; dependency still unauthorized (`RATE-LIMIT-ASSESSMENT.md`).
+3. (Existing manual/deferred items unchanged — see Blockers below.)
 
 ## Blockers / manual steps pending
 
 - **RESOLVED:** deployment-path blocker → **Option A local tunnel executed** (HTTP-level verification complete, `runtime-verification.md` §8).
 - **RESOLVED (2026-11-16):** Vapi Dashboard configuration + spoken T1–T5 + T6 probe + webhook-log evidence + URL restoration — **all done** (configured programmatically as dedicated test artifacts; evidence in `runtime-verification.md` §2/§7/§8.1; tunnel stopped; production assistant untouched).
-- **PENDING (user):** cross-check the spoken-test report → **Phase 2 runtime sign-off**; then explicit Phase 3 implementation approval on `docs/vapi/phase3-call-context-architecture.md` (conditional design approval given; 8 requirements addressed; runtime-precedence condition now empirically proven).
+- **RESOLVED (2026-11-16):** **Phase 2 runtime sign-off — GRANTED** (user cross-check accepted T1–T6b + restoration; local runtime sign-off only).
+- **PENDING (user):** review of the three Phase 3 planning deliverables (`phase3-implementation-plan.md`, `phase3-security-review.md`, `phase3-test-plan.md`) + answers to Q1–Q7 → **separate explicit Phase 3 coding authorization** (Phase 3 coding remains BLOCKED until then).
 - **NOT TESTED:** rate limiting in the actual deployment environment (unit-tested only; process-local store = per-instance only on Vercel — see `RATE-LIMIT-ASSESSMENT.md`).
 - **NOT DEPLOYED:** Phase 2 endpoint exists only locally — `https://www.wall-v.com/api/vapi/tools` is still 404 in production until an authorized push; the 3 tools + test assistant currently point at the production URL (correct final config, will start working post-deploy).
 - **DEFERRED (own controlled step):** production DB seed (`npm run seed:ai-tools`) — requires DB backup + URI preflight first: the seed `$set`-overwrites admin edits to categories/tags/providers/plans (tool records themselves are `$setOnInsert`-safe). No local `.env`/`MONGODB_URI`.
