@@ -43,8 +43,10 @@ export async function POST(request: Request) {
       context,
       resourceType,
       resourceId,
+      // identity + permissions resolved server-side only
       userId: user?.userId,
       userRole: user?.role || "customer",
+      permissions: user?.permissions ?? [],
       channel: "dashboard",
       workflowId,
       agentId,

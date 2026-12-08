@@ -24,6 +24,8 @@ export interface OrchestrationRequest {
   resourceId?: string;
   userId?: string;
   userRole?: string;
+  /** server-resolved permissions; never client-supplied */
+  permissions?: string[];
   channel?: string;
   workflowId?: string;      // Force a specific workflow
   agentId?: string;         // Force a specific agent
@@ -66,6 +68,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     resourceId,
     userId,
     userRole = "customer",
+    permissions = [],
     channel = "dashboard",
     workflowId,
     agentId,
@@ -78,7 +81,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
 
   // If a specific workflow is requested, run it
   if (workflowId) {
-    return executeWorkflow(workflowId, message, { userId, userRole, context, resourceType, resourceId }, timeout);
+    return executeWorkflow(workflowId, message, { userId, userRole, permissions, context, resourceType, resourceId }, timeout);
   }
 
   // 1. Match agents to the request
@@ -139,6 +142,10 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
     temperature: agent.temperature || 0.7,
     maxTokens: agent.maxTokens || 4000,
     maxIterations,
+    // server-resolved identity for tool authorization
+    userRole,
+    userId,
+    permissions,
   });
 
   // 4. If the agent wants to delegate, handle it
@@ -162,7 +169,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
       const delegateResult = await executeDelegation(
         args,
         message,
-        { userId, userRole, context, resourceType, resourceId },
+        { userId, userRole, permissions, context, resourceType, resourceId },
         timeout - (Date.now() - startTime)
       );
       steps.push(delegateResult);
@@ -212,7 +219,7 @@ export async function orchestrate(request: OrchestrationRequest): Promise<Orches
 async function executeWorkflow(
   workflowId: string,
   inputMessage: string,
-  context: { userId?: string; userRole?: string; context?: string; resourceType?: string; resourceId?: string },
+  context: { userId?: string; userRole?: string; permissions?: string[]; context?: string; resourceType?: string; resourceId?: string },
   timeout: number
 ): Promise<OrchestrationResult> {
   const startTime = Date.now();
@@ -288,6 +295,9 @@ async function executeWorkflow(
           temperature: agent.temperature || 0.7,
           maxTokens: agent.maxTokens || 4000,
           maxIterations: 3,
+          userRole: context.userRole,
+          userId: context.userId,
+          permissions: context.permissions ?? [],
         });
 
         previousOutput = result.response;
@@ -373,7 +383,7 @@ async function executeWorkflow(
 async function executeDelegation(
   delegation: { agentSlug?: string; agentId?: string; message: string },
   originalMessage: string,
-  context: { userId?: string; userRole?: string; context?: string; resourceType?: string; resourceId?: string },
+  context: { userId?: string; userRole?: string; permissions?: string[]; context?: string; resourceType?: string; resourceId?: string },
   timeout: number
 ): Promise<StepResult> {
   const start = Date.now();
@@ -411,6 +421,9 @@ async function executeDelegation(
       temperature: targetAgent.temperature || 0.7,
       maxTokens: targetAgent.maxTokens || 4000,
       maxIterations: 3,
+      userRole: context.userRole,
+      userId: context.userId,
+      permissions: context.permissions ?? [],
     });
 
     return {

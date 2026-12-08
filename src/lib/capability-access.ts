@@ -16,6 +16,7 @@
  * Nothing here ever returns secrets, credentials, or other users' data.
  */
 import type { CapabilityDefinition } from "@/lib/capability-registry";
+import { canExecuteTools, isAnonymousRole, isStaffRole } from "@/lib/agent-identity";
 
 export type CapabilityAudience = "public" | "client" | "staff";
 
@@ -60,13 +61,32 @@ const CUSTOMER_ROLES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * May this caller execute this assistant tool?
- * Anonymous (no role) → explicit allow-list only. Any authenticated role →
- * allowed through (existing internal RBAC still applies downstream).
+ * May this caller execute this assistant tool? DENY-BY-DEFAULT.
+ *
+ * - Explicit public tools (`PUBLIC_ASSISTANT_TOOLS`) → allowed (public
+ *   inquiry / lead-generation + read-only service info).
+ * - Anonymous (no role) → ONLY the public allow-list.
+ * - Authenticated ordinary customers → ONLY the public allow-list; internal
+ *   management / financial / payment / project / administrative tools are
+ *   NOT executable without authorization.
+ * - Authenticated staff → public + non-public, AND must satisfy
+ *   `canExecuteTools` (super-admin/admin OR explicit `tools:execute` OR `*`).
+ *   Tool-level RBAC is re-checked at execution time in `executeTool`,
+ *   `executeManagementTool` and `executeConversationTool`.
+ *
+ * Role + permissions MUST be server-resolved; never client-supplied.
  */
-export function isAssistantToolAllowed(toolName: string, role?: string | null): boolean {
-  if (role && role.trim().length > 0) return true;
-  return PUBLIC_ASSISTANT_TOOLS.has(toolName);
+export function isAssistantToolAllowed(
+  toolName: string,
+  role?: string | null,
+  permissions: string[] = []
+): boolean {
+  const name = (toolName ?? "").trim();
+  if (!name) return false;
+  if (PUBLIC_ASSISTANT_TOOLS.has(name)) return true; // public intake + service info
+  if (isAnonymousRole(role)) return false; // anonymous: allow-list only
+  if (!isStaffRole(role)) return false; // ordinary customers cannot run internal tools
+  return canExecuteTools(role, permissions); // staff + tools:execute / admin / *
 }
 
 /** Derive an audience from the registry's existing auth fields. */

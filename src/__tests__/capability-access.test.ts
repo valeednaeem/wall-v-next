@@ -66,12 +66,32 @@ describe("isAssistantToolAllowed (visitor default-deny)", () => {
     }
   });
 
-  it("allows any authenticated role through (existing RBAC applies downstream)", () => {
-    for (const role of ["customer", "manager", "admin", "staff", "super-admin"]) {
-      expect(isAssistantToolAllowed("lookup_user", role)).toBe(true);
-      expect(isAssistantToolAllowed("get_invoices", role)).toBe(true);
-      expect(isAssistantToolAllowed("any_unknown_tool", role)).toBe(true);
+  it("deny-by-default: ordinary customers cannot run internal tools", () => {
+    // anonymous already covered above; authenticated non-staff also denied
+    for (const role of ["customer", "client", "user", "visitor", "guest", "manager", "prospect"]) {
+      expect(isAssistantToolAllowed("lookup_user", role, ["*"])).toBe(false);
+      expect(isAssistantToolAllowed("get_invoices", role, ["*"])).toBe(false);
+      expect(isAssistantToolAllowed("create_blog_post", role, ["*"])).toBe(false);
+      expect(isAssistantToolAllowed("create_payment_request", role, ["*"])).toBe(false);
+      expect(isAssistantToolAllowed("any_unknown_tool", role, ["*"])).toBe(false);
     }
+    // public allow-list still available to any authenticated caller
+    expect(isAssistantToolAllowed("create_inquiry", "customer")).toBe(true);
+    expect(isAssistantToolAllowed("create_lead", "customer")).toBe(true);
+  });
+
+  it("authenticated staff require tools:execute (or admin / `*`) for non-public tools", () => {
+    // staff without tools:execute -> denied
+    expect(isAssistantToolAllowed("get_invoices", "staff", [])).toBe(false);
+    expect(isAssistantToolAllowed("create_blog_post", "admin", [])).toBe(true); // admin role
+    // explicit tools:execute -> allowed
+    expect(isAssistantToolAllowed("get_invoices", "staff", ["tools:execute"])).toBe(true);
+    expect(isAssistantToolAllowed("create_blog_post", "marketing", ["tools:execute"])).toBe(true);
+    // super-admin `*`
+    expect(isAssistantToolAllowed("get_invoices", "super-admin", ["*"])).toBe(true);
+    expect(isAssistantToolAllowed("create_blog_post", "super-admin", ["*"])).toBe(true);
+    // public tool never requires permission
+    expect(isAssistantToolAllowed("create_inquiry", "staff", [])).toBe(true);
   });
 
   it("allow-list contains no privileged tools", () => {

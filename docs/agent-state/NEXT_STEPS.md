@@ -1,7 +1,60 @@
 # Wall-V — Agent Next Steps
 
 > Prioritized unfinished work. Updated at every checkpoint.
-> **Last updated:** 2026-11-16 (**Phase 2 runtime sign-off GRANTED by user**; Phase 3 Authorization Gate executed — planning deliverables written (`docs/vapi/phase3-{implementation-plan,security-review,test-plan}.md`); **Phase 3 coding NOT authorized — STOPPED awaiting explicit coding approval**; 259 tests / 17 suites, tsc 0, lint 0, NOT pushed)
+> **Last updated:** 2026-12-07 (conversation ownership + atomic persistence remediation implemented; final checks recorded; no commit/push/deploy)
+
+## Conversation Ownership + Atomic Persistence remediation (2026-12-07; implemented + locally verified; NOT released)
+
+- [x] One shared `appendConversationMessages` writer: `_id + requestedBy`, atomic `$push.messages.$each` + `$inc.messageCount`; conditional failure not success; stale `.save`, pre-append, duplicate user/assistant, and duplicate current LLM message removed; `executeAIRequest` result checked; conversation append ordered last; `saveSatisfaction` replaced unscoped `updateOne` with scoped + checked conditional; `applyUserScope` restricted to owned records + safe no-match + explicit admin/system permission; project-manager removed; ownerless `requestedBy=null` / missing inaccessible; conversation reads + conversation-created routes safe; `sessionId` checks across `active` / `ended` / `archived` / `escalated`; inactive + foreign + invalid rejected; no replacement; session creation serialized per process; `PUBLIC_ASSISTANT_TOOLS` preserved; anonymous public intake skips conversation persistence rather than append to ownerless; safe errors. No schema change.
+- [x] **Local checks.** Full Jest 22 / 349; typecheck; lint; build. Final rerun recorded. Lint + Mongoose + build output warnings repo-wide; no Critical/High can be waived.
+- [ ] **Independent re-verification.**
+- [ ] **Disposable-Mongo concurrent + real persistence test**; no production DB / no production data checks.
+- [ ] **Cross-instance concurrent duplicate active session prevention.** Per-process lock only. Before any migration: read-only duplicate aggregation for `{agent,sessionId}` across `active`,`ended`,`archived`,`escalated`; check ownerless + foreign + invalid + inactive conflicts; backup + approval; choose inactive scope + key `{agent,sessionId}` partial `status="active"` vs global; proposed `{ agent:1, sessionId:1 }` index; no migration / reassignment / schema change applied. Safe inactive policy required.
+- [ ] **Conversation append + `AgentExecution` + agent stats transactionality?** No claim; conversation no assistant on failed `executeAIRequest`; no automatic rollback of execution/stats; no claim failed call can't have prior side effects.
+- [ ] **Vercel Preview + production.** inspect project + production branch + Preview; verify clean sprint-only release diff + unrelated payment + Vapi + marketplace + docs changes; commit SHA; Preview hosted matrix; then production only after zero remaining Critical/High + checks + approval. Not run.
+- **Scope preserved.** No payment + billing + 2Checkout + Paddle + Safepay + Marketplace + Vapi changes; no deps; no prod DB; no migration. **Next separate workstream after sprint:** 2Checkout retirement + Paddle/Safepay audit/migration.
+
+## Task 01A — Secure `/api/agents/master-chat` Auth + Conversation Ownership (DONE; not Task 01 complete)
+
+- [x] `getAuthUser`. `401`. server `userId`, `role`, `permissions`, `email`. safe server `visitor`. `requestedBy`. `visitor`. `context`. `page`.
+- [x] `ConversationIdentity`. `canAccessConversation`. `requestedBy`. `visitor.id`. `allowStaff=false`. `sessionId`. no `sessionId`. only.
+- [x] Existing conversation `canAccessConversation`. rechecks. reject `403`. malformed `400`. foreign + explicitly invalid session reject; no replacement.
+- [x] `requestedBy`. `visitor`.
+- [x] Validate `message`. `agentId`. `mongoose`. `sessionId`. `visitor`. `context`. malformed JSON.
+- [x] Route `src/app/api/agents/master-chat/route.ts`. tests `src/__tests__/master-chat-security.test.ts`. docs.
+- [x] 13 new + mapping tests. Focused **4/79**; full **20/325**; `npx --no-install tsc --noEmit`. `npm run lint`.
+- [x] Public `PUBLIC_ASSISTANT_TOOLS`. unaffected.
+- **Remaining:** 01B all conversation reads/writes; 01C `applyUserScope`. null-owned + `includeAll`. 01D tool permissions + scope; 01E independent re-verification.
+- **Scope:** no schemas/deps/payment/billing/subscriptions/credits/refunds/marketplace/Vapi/docs-vapi/unrelated; no production; no commit/push/deploy.
+
+### Recommended next task after owner review
+**Task 01B** — audit + secure all `AgentConversation`. read/write/delete + append + `saveSatisfaction`. `/api/agents/conversations`. `/api/ai/history`. `/api/agents/[id]`. etc.
+
+## Task 02A — Payment Secrets + Webhook Security + Integration Auth + SSRF (DONE; awaiting approval)
+
+- [x] **Payment secrets:** `src/lib/secret-crypto.ts` AES-256-GCM `enc:v1`; `PAYMENT_CREDENTIALS_ENCRYPTION_KEY`; `encryptSecret` throws `SecretEncryptionUnavailable`; `decryptSecret` legacy + `enc:v1`; never return secrets; `safeEqual`; `redactSecrets`. `PaymentGateway` schema unchanged. `safeGateway`; `SETTINGS_VIEW`/`SETTINGS_EDIT`. 2Checkout `buyLinkSecret`/`ipnSecret`/`TWOCHECKOUT_SECRET_KEY`/`merchantCode`. No new deps.
+- [x] **Webhooks:** provider-specific verification; 2Checkout HMAC-SHA256 `verifyIpnHash` + `verifyWebhookNotification`; `safeEqual`; fail-closed; no `verified:true`; no trust client `verified`; remove insecure fallback; atomic `findOneAndUpdate`; `subscriptionActivatedAt`; `redactSecrets` `Payment.gatewayResponse`/`PaymentAuditLog.details`/`gatewayRawEvent`; safe `catch`; Vapi/Dograh `safeEqual`; `verifyPayment`→`false`. 2Checkout retained; no Paddle/Safepay; no invented algorithms.
+- [x] **`/api/pm/integrations`:** `getAuthUser` + `SETTINGS_VIEW`/`SETTINGS_MANAGE`; deny-by-default; sanitized; `getRawWebhooks` server-only; `getApiKeys` not exposed.
+- [x] **SSRF `testWebhook`:** `src/lib/ssrf.ts`; http/https; no userinfo; block localhost/loopback/private/link-local/reserved IPv4+IPv6/CGNAT/metadata/internal; `dns.promises.lookup` all; pinned `lookup`; manual redirect revalidation + cap; no https→http; strict timeout; cap response; safe message; `safeFetchWebhook`; no real internal requests in tests.
+- [x] **Safe migration:** no destructive DB migration; no schema change; plaintext read server-side; new writes encrypted; optional non-destructive re-encrypt; `PAYMENT_CREDENTIALS_ENCRYPTION_KEY` required; not applied to production.
+- [x] `npx tsc --noEmit` 0; `npm run lint` 0-error; `npx jest` **19/312** (18/282 + 30 `security-task02a`).
+- [x] `src/__tests__/security-task02a.test.ts`. Docs `PROGRESS_LOG` Task 02A + this file + `PROJECT_STATE`.
+- **No** marketplace/CreditLedger/Organization/Membership/Job/StoredFile/subscription-credit; no Task 02B; no commit/push/deploy; no prod env changes; no destructive migration. **STOP — awaiting approval.**
+
+### Recommended next (NOT started)
+Task 02B items (`escapeRegex`, `handleApiError`, `AgentApproval`, etc.) and Marketplace Slice 0 remain blocked. **No marketplace started.**
+
+## Task 01 — Security Baseline (DONE; awaiting approval for Task 02)
+
+- [x] `/api/agents/chat`: server-side `getAuthUser`; ignore `visitor.role`/`visitor.userId`/`visitor.id`; no spoofed `context.*`; `requestedBy`; sanitized `context`.
+- [x] Conversation ownership `src/lib/conversation-ownership.ts`; `orchestrateConversation`/`executeAIRequest`/`unified-request-processor`/`/api/agents/chat`/`/api/agents/[id]/test`; safe-fail malformed/missing/unauthorized; `ConversationAccessError`→403/400; sanitized `visitorState`.
+- [x] `isAssistantToolAllowed` deny-by-default + `tools:execute`; `isToolAllowed` deny-by-default + `isStaffRole`; `executeTool`/`executeConversationTool`/`executeManagementTool` re-check; strip injected `_role`/`_userId`/`role`/`permissions`/`userRole`; `applyUserScope` user scoping; `projects:edit`; `canExecuteTools`; propagate identity+`permissions`. `PUBLIC_ASSISTANT_TOOLS` + public inquiry/lead-gen preserved. `tools:execute` enforced. No `TOOLS_USE`/`TOOLS_MANAGE`. No deps.
+- [x] `npx tsc --noEmit` 0; `npm run lint` 0-error; `npx jest` **18/282**; `security-baseline.test.ts` (10 cases) + `capability-access.test.ts` updated.
+- [x] Docs `docs/agent-state/PROGRESS_LOG.md` (Task 01 entry); this file.
+- **No code deps added; no DB/schema; no payment; no marketplace; no `organizationId`; not committed/pushed/deployed.**
+
+### Recommended Task 02 (NOT started)
+Security baseline extension: `escapeRegex`, safe `handleApiError`, `PaymentGateway` secret vault + no secret echo, `/api/pm/integrations` role + `testWebhook` SSRF + no echo + webhook signing, `AgentApproval` wiring (`isWriteOperation`/`riskLevel`/`requireApproval`/`AGENTS_APPROVE`), execution scope tests. Then (separate) Marketplace Slice 0. **STOP — awaiting approval.**
 
 ## Priority 1 — Persistent project checkpoints
 
@@ -57,7 +110,7 @@
 
 > **STOP POINT (2026-11-16, Phase 3 Authorization Gate):** Phase 2 runtime sign-off **granted** (user cross-check accepted all 7 tests + restoration; local sign-off only, not production-deployment approval; boundary noted — T6 ≠ identity/session-binding proof). Phase 3 **planning-only** gate executed: three deliverables written + agent-state docs updated; **no application code, no DB records, no Vapi config, no dependencies**. Approval boundaries now: Phase 2 runtime **signed off**; Phase 3 planning **authorized (done)**; **Phase 3 coding NOT authorized**; push/deploy/production-DB NOT authorized. **No push, no deploy.**
 
-1. **User reviews the three Phase 3 planning deliverables** (`phase3-implementation-plan.md`, `phase3-security-review.md`, `phase3-test-plan.md`) + answers open questions Q1–Q7 → issues a **separate explicit Phase 3 coding authorization**. **Phase 3 coding waits for that authorization — do not start it.**
+1. **User reviewed the Phase 3 planning deliverables and passed the planning review**, then issued **three security refinements** (A: secure browser OTP entry replacing spoken OTP; B: revoked-token checks on new endpoints; C: verification-request abuse protection) + adopted Q1–Q7 decisions. Agent **revised all three Phase 3 planning documents** accordingly (implementation plan, security review, test plan) and updated state docs. **Next:** user reviews the **revised** planning documents + state docs, then issues a **separate, narrowly scoped explicit coding authorization for Stage S1** (or confirms deferral). **Phase 3 coding waits for that authorization — do not start it.**
 2. **Rate limiting:** prioritized pre-rollout (reconfirmed) — Upstash adapter behind `checkRateLimit`; **cost & usage review required before implementation**; dependency still unauthorized (`RATE-LIMIT-ASSESSMENT.md`).
 3. (Existing manual/deferred items unchanged — see Blockers below.)
 
@@ -66,7 +119,7 @@
 - **RESOLVED:** deployment-path blocker → **Option A local tunnel executed** (HTTP-level verification complete, `runtime-verification.md` §8).
 - **RESOLVED (2026-11-16):** Vapi Dashboard configuration + spoken T1–T5 + T6 probe + webhook-log evidence + URL restoration — **all done** (configured programmatically as dedicated test artifacts; evidence in `runtime-verification.md` §2/§7/§8.1; tunnel stopped; production assistant untouched).
 - **RESOLVED (2026-11-16):** **Phase 2 runtime sign-off — GRANTED** (user cross-check accepted T1–T6b + restoration; local runtime sign-off only).
-- **PENDING (user):** review of the three Phase 3 planning deliverables (`phase3-implementation-plan.md`, `phase3-security-review.md`, `phase3-test-plan.md`) + answers to Q1–Q7 → **separate explicit Phase 3 coding authorization** (Phase 3 coding remains BLOCKED until then).
+- **PENDING (user):** review of the **revised** Phase 3 planning deliverables (post-refinement) + confirmation of the revised plan → **separate explicit Phase 3 coding authorization** (narrowly scoped to Stage S1 if approved; Phase 3 coding remains BLOCKED until then). Refinements now resolved in docs: A secure browser OTP, B revoked-token checks, C sending abuse protection; Q1–Q7 decisions adopted (Q4 global send-verification fix kept separate).
 - **NOT TESTED:** rate limiting in the actual deployment environment (unit-tested only; process-local store = per-instance only on Vercel — see `RATE-LIMIT-ASSESSMENT.md`).
 - **NOT DEPLOYED:** Phase 2 endpoint exists only locally — `https://www.wall-v.com/api/vapi/tools` is still 404 in production until an authorized push; the 3 tools + test assistant currently point at the production URL (correct final config, will start working post-deploy).
 - **DEFERRED (own controlled step):** production DB seed (`npm run seed:ai-tools`) — requires DB backup + URI preflight first: the seed `$set`-overwrites admin edits to categories/tags/providers/plans (tool records themselves are `$setOnInsert`-safe). No local `.env`/`MONGODB_URI`.

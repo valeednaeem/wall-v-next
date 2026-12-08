@@ -14,7 +14,7 @@
  *   // result.toolCallsMade — verified tool results
  */
 
-export { orchestrateConversation } from "./orchestrator";
+export { orchestrateConversation, ConversationAccessError } from "./orchestrator";
 export { extractFromMessage, determineRequiredActions, shouldTriggerBilling, parseBudgetAmount } from "./state-manager";
 export { createVisitorState } from "./types";
 export { executeConversationTool } from "./tool-executor";

@@ -9,6 +9,9 @@ import connectToDatabase from "@/lib/mongodb";
 import { executeAIRequest } from "@/lib/ai-execution-engine";
 import { requireAuthFromCookie, ADMIN_ROLES } from "@/lib/api-middleware";
 import { executeContentTool } from "@/lib/content-agent-tools";
+import { isAssistantToolAllowed } from "@/lib/capability-access";
+import { appendConversationMessages, canAccessConversation, isValidConversationSessionId, withConversationSessionLock } from "@/lib/conversation-ownership";
+import { applyConversationScope } from "@/lib/data-isolation";
 
 const MASTER_AGENT_SLUG = "project-manager";
 
@@ -50,7 +53,12 @@ async function handleGetAgentStatus(agentId: string) {
     .lean();
   if (!agent) return { error: "Agent not found" };
 
-  const recentConversations = await AgentConversation.countDocuments({ agent: agent._id, createdAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } });
+  const recentConversations = await AgentConversation.countDocuments(
+    applyConversationScope(
+      { agent: agent._id, createdAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } },
+      { includeAll: true }
+    )
+  );
   const recentExecutions = await AgentExecution.countDocuments({ agent: agent._id, createdAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } });
   const failedExecutions = await AgentExecution.countDocuments({ agent: agent._id, status: "failed", createdAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } });
 
@@ -140,7 +148,9 @@ async function handleGetSystemHealth() {
   const totalToday = recentExecutions.length;
   const totalCostToday = recentExecutions.reduce((sum, e) => sum + (e.cost || 0), 0);
 
-  const activeConversations = await AgentConversation.countDocuments({ status: "active", createdAt: { $gte: oneHourAgo } });
+  const activeConversations = await AgentConversation.countDocuments(
+    applyConversationScope({ status: "active", createdAt: { $gte: oneHourAgo } }, { includeAll: true })
+  );
 
   const agentsWithErrors = await Agent.find({ "stats.failedExecutions": { $gt: 0 } })
     .select("name slug stats.failedExecutions")
@@ -206,7 +216,28 @@ async function handleGenerateReport(type: string, dateRange = "week") {
 
 // ─── Tool Router ────────────────────────────────────────────────────────────
 
-async function executeInternalTool(toolName: string, args: Record<string, unknown>) {
+interface InternalToolIdentity {
+  userId: string;
+  role?: string | null;
+  permissions?: string[];
+}
+
+async function executeInternalTool(toolName: string, args: Record<string, unknown>, identity: InternalToolIdentity) {
+  // Model output selects a tool; authorization comes only from the verified
+  // admin session. Re-check execution-time tool policy; strip injected fields.
+  const permissions = identity.permissions ?? [];
+  const role = identity.role ?? null;
+  if (!isAssistantToolAllowed(toolName, role, permissions)) {
+    return { error: `Access denied: ${toolName}`, code: "ACCESS_DENIED" };
+  }
+  const safeArgs = { ...args };
+  delete safeArgs._role;
+  delete safeArgs._userId;
+  delete safeArgs.role;
+  delete safeArgs.permissions;
+  delete safeArgs.userRole;
+  args = safeArgs;
+
   switch (toolName) {
     case "get_workforce_overview": return handleGetWorkforceOverview();
     case "get_agent_status": return handleGetAgentStatus(args.agentId as string);
@@ -256,7 +287,7 @@ async function executeInternalTool(toolName: string, args: Record<string, unknow
     case "get_image_info":
     case "generate_image_variants":
       const { executeManagementTool } = await import("@/lib/management-agent-tools");
-      return await executeManagementTool(toolName, args);
+      return await executeManagementTool(toolName, args, role ?? undefined, { userId: identity.userId, role, permissions });
     default: return { error: `Unknown tool: ${toolName}` };
   }
 }
@@ -273,10 +304,17 @@ export async function POST(request: NextRequest) {
     }
 
     await connectToDatabase();
-    const { message, sessionId } = await request.json();
+    const body: unknown = await request.json();
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+    }
+    const { message, sessionId } = body as { message?: unknown; sessionId?: unknown };
 
-    if (!message) {
+    if (typeof message !== "string" || message.trim().length === 0) {
       return NextResponse.json({ error: "Message is required" }, { status: 400 });
+    }
+    if (sessionId !== undefined && (typeof sessionId !== "string" || !isValidConversationSessionId(sessionId))) {
+      return NextResponse.json({ error: "Invalid sessionId" }, { status: 400 });
     }
 
     // Find or create master agent
@@ -288,35 +326,49 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Master agent not configured" }, { status: 500 });
     }
 
-    const chatSessionId = sessionId || `admin-master-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const chatSessionId = typeof sessionId === "string" && sessionId.trim()
+      ? sessionId.trim()
+      : `admin-master-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const conversationIdentity = {
+      userId: auth.user.userId,
+      role: auth.user.role,
+      visitorId: auth.user.userId,
+      allowStaff: true, // admin role checked above; shared helper still checks admin
+    };
+    const denyConversation = () => NextResponse.json(
+      { error: "Conversation not found or you do not have access to it" },
+      { status: 403 }
+    );
 
-    // Find or create conversation
-    let conversation = await AgentConversation.findOne({
-      agent: masterAgent._id,
-      sessionId: chatSessionId,
-      status: "active",
-    });
+    // Check across statuses. Foreign/malformed/foreign-session ids never
+    // trigger replacement; inactive own/foreign sessions are rejected safely.
+    const conversation = await withConversationSessionLock(
+      masterAgent._id.toString(),
+      chatSessionId,
+      async () => {
+        const existing = await AgentConversation.findOne({ agent: masterAgent._id, sessionId: chatSessionId });
+        if (existing) {
+          if (!canAccessConversation(existing, conversationIdentity)) return null;
+          return existing.status === "active" ? existing : null;
+        }
+        return AgentConversation.create({
+          agent: masterAgent._id,
+          sessionId: chatSessionId,
+          channel: "dashboard",
+          visitor: { id: auth.user.userId, name: auth.user.email || "Admin", email: auth.user.email || "" },
+          context: { page: "/dashboard/master-agent", metadata: { mode: "internal" } },
+          requestedBy: auth.user.userId,
+          startedAt: new Date(),
+          messageCount: 0,
+          tokenUsage: { prompt: 0, completion: 0, total: 0 },
+          cost: 0,
+        });
+      }
+    );
+    if (!conversation) return denyConversation();
 
-    if (!conversation) {
-      conversation = await AgentConversation.create({
-        agent: masterAgent._id,
-        sessionId: chatSessionId,
-        channel: "dashboard",
-        visitor: { userId: auth.user.userId, name: auth.user.email, role: auth.user.role },
-        context: { page: "/dashboard/master-agent", mode: "internal" },
-        startedAt: new Date(),
-        messageCount: 0,
-        tokenUsage: { prompt: 0, completion: 0, total: 0 },
-        cost: 0,
-      });
-    }
-
-    // Add user message
-    conversation.messages.push({ role: "user", content: message, timestamp: new Date() });
-    conversation.messageCount += 1;
-    await conversation.save();
-
-    const conversationHistory = conversation.messages.slice(-20).map(
+    // `executeAIRequest` owns shared atomic append; don't pre-push user.
+    const conversationHistory = conversation.messages.slice(-19).map(
       (m: { role: string; content: string }) => ({ role: m.role as "user" | "assistant", content: m.content })
     );
 
@@ -401,6 +453,7 @@ Always respond in a professional, concise manner suitable for an operations dash
       context: {
         userId: auth.user.userId,
         userRole: auth.user.role,
+        permissions: auth.user.permissions ?? [],
         visitorId: auth.user.userId,
         visitorName: auth.user.email || "Admin",
         visitorEmail: auth.user.email || "",
@@ -410,7 +463,16 @@ Always respond in a professional, concise manner suitable for an operations dash
       },
       conversationHistory,
       agentId: masterAgent._id.toString(),
+      appendConversation: false, // persist final transformed response once
     });
+
+    if (!result.success) {
+      const conversationFailure = result.errors.some((e) => e.startsWith("conversation_"));
+      return NextResponse.json(
+        { error: conversationFailure ? "Conversation not found or you do not have access to it" : "AI execution failed" },
+        { status: conversationFailure ? 403 : 500 }
+      );
+    }
 
     let responseText = result.response || "";
 
@@ -420,7 +482,11 @@ Always respond in a professional, concise manner suitable for an operations dash
       try {
         const toolCall = JSON.parse(toolMatch[1]);
         if (toolCall.tool) {
-          const toolResult = await executeInternalTool(toolCall.tool, toolCall.args || {});
+          const toolResult = await executeInternalTool(
+            toolCall.tool,
+            toolCall.args || {},
+            { userId: auth.user.userId, role: auth.user.role, permissions: auth.user.permissions ?? [] }
+          );
           responseText = `**${toolCall.tool}** result:\n\n${JSON.stringify(toolResult, null, 2)}`;
         }
       } catch {
@@ -428,10 +494,15 @@ Always respond in a professional, concise manner suitable for an operations dash
       }
     }
 
-    // Add assistant response
-    conversation.messages.push({ role: "assistant", content: responseText, timestamp: new Date() });
-    conversation.messageCount += 1;
-    await conversation.save();
+    const appended = await appendConversationMessages(
+      conversation._id,
+      { userId: auth.user.userId, role: auth.user.role, visitorId: auth.user.userId, allowStaff: true },
+      [
+        { role: "user", content: message, timestamp: new Date() },
+        { role: "assistant", content: responseText, timestamp: new Date() },
+      ]
+    );
+    if (!appended) return NextResponse.json({ error: "Conversation not found or you do not have access to it" }, { status: 403 });
 
     // Log execution
     await AgentExecution.create({
@@ -466,10 +537,9 @@ Always respond in a professional, concise manner suitable for an operations dash
       response: responseText,
       conversationId: conversation._id,
       sessionId: chatSessionId,
-      messageCount: conversation.messageCount,
+      messageCount: appended.messageCount,
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Master agent chat failed";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Master agent chat failed" }, { status: 500 });
   }
 }

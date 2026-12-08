@@ -10,6 +10,7 @@
  * This replaces the fragmented execution paths that existed before.
  */
 
+import mongoose from "mongoose";
 import connectToDatabase from "@/lib/mongodb";
 import Agent from "@/models/agent";
 import AgentConversation from "@/models/agent-conversation";
@@ -31,6 +32,7 @@ import {
   validateProviderConfig,
   type ProviderName,
 } from "@/lib/ai-provider-adapter";
+import { appendConversationMessages, loadOwnedConversation } from "@/lib/conversation-ownership";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -58,6 +60,8 @@ export interface ExecutionContext {
   projectId?: string;
   page?: string;
   isClientFacing?: boolean;
+  /** server-resolved permissions; never client-supplied */
+  permissions?: string[];
 }
 
 export interface ExecutionInput {
@@ -66,6 +70,8 @@ export interface ExecutionInput {
   conversationHistory?: { role: "user" | "assistant"; content: string }[];
   agentId?: string;
   maxAgents?: number;
+  /** Internal trusted wrappers can disable shared append only if they persist atomically themselves. Default: append. */
+  appendConversation?: boolean;
 }
 
 export interface AgentExecutability {
@@ -303,6 +309,20 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
     const capabilities = resolveCapabilities(classified);
     const primaryCapability = capabilities[0] || null;
 
+    const conversationIdSupplied =
+      Object.prototype.hasOwnProperty.call(input.context, "conversationId") &&
+      input.context.conversationId !== undefined;
+    if (conversationIdSupplied) {
+      const rawConversationId: unknown = input.context.conversationId;
+      if (
+        typeof rawConversationId !== "string" ||
+        rawConversationId.trim().length === 0 ||
+        !mongoose.isValidObjectId(rawConversationId.trim())
+      ) {
+        return conversationRejected(classified, primaryCapability, null, null, "malformed", startTime);
+      }
+    }
+
     // ── Step 3: Resolve agents ──────────────────────────────────────────
     let resolution: ResolutionResult | null = null;
 
@@ -510,6 +530,21 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
       { role: "user" as const, content: input.message },
     ];
 
+    // Reject explicitly invalid/foreign/inactive conversation ids BEFORE
+    // provider invocation. Ownership + active status are rechecked atomically.
+    if (conversationIdSupplied) {
+      const suppliedConversationId = (input.context.conversationId as string).trim();
+      const access = await loadOwnedConversation(suppliedConversationId, {
+        userId: input.context.userId ?? null,
+        role: input.context.userRole ?? null,
+        visitorId: input.context.userId ?? input.context.visitorId ?? null,
+        allowStaff: false,
+      });
+      if (!access.ok) {
+        return conversationRejected(classified, primaryCapability, resolution, executability, access.reason, startTime);
+      }
+    }
+
     const adapter = getProviderAdapter(model);
     const providerResult = await adapter.chat({
       model,
@@ -525,21 +560,43 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
     const duration = Date.now() - startTime;
 
     // ── Step 9: Save conversation and execution ─────────────────────────
-    let conversationId = input.context.conversationId || "";
+    const rawConversationId: unknown = input.context.conversationId;
+    let conversationId = "";
     let conversation;
 
-    if (conversationId) {
-      conversation = await AgentConversation.findById(conversationId);
+    // Conversation ownership: a supplied conversationId must reference an
+    // existing active conversation owned by this caller. Omission alone permits
+    // generated session + conversation ids. Explicitly invalid/foreign/inactive
+    // ids reject; no replacement conversation is created.
+    if (conversationIdSupplied) {
+      if (typeof rawConversationId !== "string" || rawConversationId.trim().length === 0) {
+        return conversationRejected(classified, primaryCapability, resolution, executability, "malformed", startTime);
+      }
+      conversationId = rawConversationId.trim();
+      const access = await loadOwnedConversation(conversationId, {
+        userId: input.context.userId ?? null,
+        role: input.context.userRole ?? null,
+        visitorId: input.context.userId ?? input.context.visitorId ?? null,
+        allowStaff: false,
+      });
+      if (!access.ok) {
+        return conversationRejected(classified, primaryCapability, resolution, executability, access.reason, startTime);
+      }
+      conversation = access.conversation;
     }
 
-    if (!conversation) {
+    const conversationOwner = typeof input.context.userId === "string" ? input.context.userId.trim() : "";
+    const canCreateOwnedConversation =
+      !!conversationOwner && mongoose.isValidObjectId(conversationOwner);
+
+    if (!conversation && !conversationIdSupplied && canCreateOwnedConversation) {
       conversation = await AgentConversation.create({
         agent: agent._id,
-        sessionId: input.context.conversationId || `exec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        sessionId: `exec-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         channel: input.context.channel,
         status: "active",
         visitor: {
-          id: input.context.visitorId || input.context.userId || "anonymous",
+          id: input.context.visitorId || conversationOwner,
           name: input.context.visitorName || "Anonymous",
           email: input.context.visitorEmail || "",
         },
@@ -553,17 +610,35 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
           },
         },
         messages: [],
-        requestedBy: input.context.userId || null,
+        requestedBy: conversationOwner,
       });
       conversationId = conversation._id.toString();
     }
 
-    // Add messages to conversation
-    conversation.messages.push(
-      { role: "user", content: input.message, timestamp: new Date() },
-      { role: "assistant", content: response, timestamp: new Date() }
-    );
-    await conversation.save();
+    if (!conversation) {
+      // Anonymous / no explicitly owned conversation callers can receive the
+      // provider response without ownerless conversation, execution, or append.
+      return buildResult({
+        success: true,
+        status: "success",
+        classified,
+        capability: primaryCapability,
+        resolution,
+        selectedAgent: resolution.primaryAgent,
+        executability,
+        provider,
+        model,
+        response,
+        toolCalls: [],
+        conversationId: "",
+        executionId: null,
+        tokenUsage: providerResult.usage,
+        duration,
+        errors: [],
+        requiresProject: primaryCapability?.requiresProject ?? false,
+        startTime,
+      });
+    }
 
     // Create execution log
     const execution = await AgentExecution.create({
@@ -592,6 +667,46 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
       $set: { "stats.lastActive": new Date() },
     });
 
+    // Single authoritative atomic append. Callers must not pre-append/save
+    // in-memory copies. `appendConversation` exists only for trusted wrappers
+    // that persist this turn themselves; default is atomic `$push` + `$inc`.
+    // This is the last fallible step for an `executeAIRequest` turn.
+    if (input.appendConversation !== false && conversationId) {
+      const appendIdentity = {
+        userId: input.context.userId ?? null,
+        role: input.context.userRole ?? null,
+        visitorId: input.context.userId ?? input.context.visitorId ?? null,
+        allowStaff: false,
+      };
+      let appended = null;
+      try {
+        appended = await appendConversationMessages(
+          conversationId,
+          appendIdentity,
+          [
+            { role: "user", content: input.message, timestamp: new Date() },
+            { role: "assistant", content: response, timestamp: new Date() },
+          ]
+        );
+      } catch {
+        appended = null;
+      }
+      if (!appended) {
+        return buildResult({
+          success: false,
+          status: "execution_error",
+          classified,
+          capability: primaryCapability,
+          resolution,
+          selectedAgent: resolution.primaryAgent,
+          executability,
+          response: "Conversation not found or you do not have access to it.",
+          errors: ["conversation_append_failed"],
+          startTime,
+        });
+      }
+    }
+
     return buildResult({
       success: true,
       status: "success",
@@ -612,10 +727,9 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
       requiresProject: primaryCapability?.requiresProject ?? false,
       startTime,
     });
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Execution failed";
+  } catch {
     const duration = Date.now() - startTime;
-    console.error("[AI Execution Engine] Error:", msg);
+    console.error("[AI Execution Engine] Error");
 
     return buildResult({
       success: false,
@@ -626,11 +740,33 @@ export async function executeAIRequest(input: ExecutionInput): Promise<Execution
       selectedAgent: null,
       executability: null,
       response: "I'm sorry, something went wrong processing your request. Please try again.",
-      errors: [msg],
+      errors: ["Execution failed"],
       duration,
       startTime,
     });
   }
+}
+
+function conversationRejected(
+  classified: ClassifiedRequest,
+  primaryCapability: CapabilityDefinition | null,
+  resolution: ResolutionResult | null,
+  executability: AgentExecutability | null,
+  reason: string,
+  startTime: number
+): ExecutionResult {
+  return buildResult({
+    success: false,
+    status: "execution_error",
+    classified,
+    capability: primaryCapability,
+    resolution,
+    selectedAgent: resolution?.primaryAgent ?? null,
+    executability,
+    response: "Conversation not found or you do not have access to it.",
+    errors: [`conversation_${reason}`],
+    startTime,
+  });
 }
 
 // ─── Result Builder ─────────────────────────────────────────────────────────

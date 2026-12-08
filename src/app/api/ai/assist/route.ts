@@ -5,6 +5,7 @@ import AgentSkill from "@/models/agent-skill";
 import AgentConversation from "@/models/agent-conversation";
 import { getAuthUser } from "@/lib/auth";
 import { checkRateLimit, getClientIp, logSecurityEvent } from "@/lib/security";
+import { appendConversationMessages, ConversationOwnershipError, withConversationSessionLock } from "@/lib/conversation-ownership";
 
 /**
  * POST /api/ai/assist
@@ -66,19 +67,41 @@ export async function POST(request: Request) {
       maxTokens: constraints?.maxLength || 2000,
     });
 
-    // 5. Log execution
-    await AgentConversation.create({
-      agent: agent._id,
-      channel: "dashboard",
-      status: "completed",
-      visitor: { id: user?.userId || "anonymous" },
-      context: { page: context },
-      messages: [
-        { role: "user", content: input || getDefaultPrompt(action, context, resourceType) },
-        { role: "assistant", content: response },
-      ],
-      outcome: "resolved",
-    });
+    // 5. Log execution for explicitly owned conversations. Conversation
+    // messages + `messageCount` use the shared atomic writer.
+    if (user?.userId) {
+      const userId = user.userId;
+      const conversationSessionId = `assist-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const conversation = await withConversationSessionLock(
+        agent._id.toString(),
+        conversationSessionId,
+        async () => {
+          const existing = await AgentConversation.findOne({ agent: agent._id, sessionId: conversationSessionId });
+          if (existing) throw new ConversationOwnershipError("Conversation session conflict");
+          return AgentConversation.create({
+            agent: agent._id,
+            sessionId: conversationSessionId,
+            channel: "dashboard",
+            status: "active",
+            visitor: { id: userId },
+            context: { page: context },
+            requestedBy: userId,
+            messages: [],
+            messageCount: 0,
+            outcome: "resolved",
+          });
+        }
+      );
+      const appended = await appendConversationMessages(
+        conversation._id,
+        { userId, role: user.role, visitorId: userId, allowStaff: false },
+        [
+          { role: "user", content: input || getDefaultPrompt(action, context, resourceType), timestamp: new Date() },
+          { role: "assistant", content: response, timestamp: new Date() },
+        ]
+      );
+      if (!appended) throw new ConversationOwnershipError();
+    }
 
     // 6. Parse suggestions from response if action is "suggest"
     let suggestions: string[] | undefined;
@@ -96,7 +119,7 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
-    console.error("AI Assist error:", error);
+    console.error("AI Assist error");
     await logSecurityEvent({
       type: "suspicious_activity",
       severity: "low",
@@ -104,7 +127,7 @@ export async function POST(request: Request) {
       ip,
       path: "/api/ai/assist",
       method: "POST",
-      details: { error: String(error) },
+      details: { error: "AI assistance failed" },
     });
     return NextResponse.json({ error: "AI assistance failed" }, { status: 500 });
   }

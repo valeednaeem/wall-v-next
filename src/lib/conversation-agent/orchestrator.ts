@@ -13,6 +13,7 @@
  * 6. Gets the final conversational response from the LLM
  */
 
+import mongoose from "mongoose";
 import connectToDatabase from "@/lib/mongodb";
 import Agent from "@/models/agent";
 import AgentConversation from "@/models/agent-conversation";
@@ -27,6 +28,38 @@ import { getOpenAITools } from "./tool-registry";
 import { executeConversationTool } from "./tool-executor";
 import { isAssistantToolAllowed } from "@/lib/capability-access";
 import { getEffectiveConfig, toOpenAITools, buildSkillContext, invalidateAgentConfig } from "@/lib/agent-registry";
+import { appendConversationMessages, loadOwnedConversation, type ConversationAccessFailure } from "@/lib/conversation-ownership";
+import type { ToolExecContext } from "@/lib/agent-identity";
+
+/** Thrown when a supplied conversation id is missing/malformed/unauthorized. */
+export class ConversationAccessError extends Error {
+  reason: ConversationAccessFailure;
+  constructor(reason: ConversationAccessFailure, message?: string) {
+    super(message ?? `Conversation access denied: ${reason}`);
+    this.name = "ConversationAccessError";
+    this.reason = reason;
+  }
+}
+
+/** Strip client-supplied identity/authorization fields from visitor state. */
+function sanitizeVisitorState(vs: Partial<VisitorState>): VisitorState {
+  const base = createVisitorState();
+  return {
+    ...base,
+    ...vs,
+    // identity / ownership / billing fields are server-controlled; ignore client-supplied values
+    userId: null,
+    clientId: null,
+    projectId: null,
+    inquiryId: null,
+    projectRequestId: null,
+    invoiceId: null,
+    invoiceNumber: null,
+    invoiceAmount: null,
+    billingReady: false,
+    source: typeof vs.source === "string" ? vs.source : base.source,
+  };
+}
 
 // ─── Logging ────────────────────────────────────────────────────────────────
 
@@ -227,8 +260,12 @@ export async function orchestrateConversation(params: {
   visitorState?: VisitorState;
   channel: "chat" | "voice" | "website" | "dashboard";
   agentId?: string;
+  /** server-resolved user id (from auth); never client-supplied */
   userId?: string;
+  /** server-resolved role; never client-supplied */
   userRole?: string;
+  /** server-resolved permissions; never client-supplied */
+  permissions?: string[];
   page?: string;
 }): Promise<OrchestrationResult> {
   const startTime = Date.now();
@@ -236,8 +273,45 @@ export async function orchestrateConversation(params: {
 
   await connectToDatabase();
 
+  // server-resolved identity for tool authorization + conversation ownership.
+  // `visitorState` from the client is sanitized; it cannot assert identity/auth.
+  const userId = params.userId ?? null;
+  const userRole = params.userRole ?? null;
+  const permissions = params.permissions ?? [];
+  const execCtx: ToolExecContext = { userId, role: userRole, permissions };
+
+  // ── Conversation ownership verification (B) ───────────────────────
+  // A supplied conversation id must reference an existing conversation that
+  // belongs to this caller. Missing/malformed/unauthorized ids fail safely.
+  let ownedConversation = null;
+  const conversationIdSupplied =
+    Object.prototype.hasOwnProperty.call(params, "conversationId") &&
+    params.conversationId !== undefined;
+  if (conversationIdSupplied) {
+    if (
+      typeof params.conversationId !== "string" ||
+      params.conversationId.trim().length === 0 ||
+      !mongoose.isValidObjectId(params.conversationId.trim())
+    ) {
+      throw new ConversationAccessError("malformed");
+    }
+    const conversationId = params.conversationId.trim();
+    const access = await loadOwnedConversation(conversationId, {
+      userId,
+      role: userRole,
+      visitorId: userId,
+      allowStaff: false,
+    });
+    if (!access.ok) {
+      throw new ConversationAccessError(access.reason);
+    }
+    ownedConversation = access.conversation;
+  }
+
   // ── Step 1: Load or create visitor state ───────────────────────────
-  let state = params.visitorState || createVisitorState({ source: params.channel });
+  let state = params.visitorState
+    ? sanitizeVisitorState(params.visitorState)
+    : createVisitorState({ source: params.channel });
 
   // ── Step 2: Extract structured data from message ───────────────────
   const previousState = { ...state };
@@ -354,19 +428,15 @@ export async function orchestrateConversation(params: {
     classified.requestType
   ) + (skillContext ? `\n\n${skillContext}` : "");
 
-  // Load conversation history
-  let conversationHistory: { role: "user" | "assistant" | "tool"; content: string; tool_call_id?: string; tool_calls?: unknown[] }[] = [];
-  if (params.conversationId) {
-    const conversation = await AgentConversation.findById(params.conversationId);
-    if (conversation) {
-      conversationHistory = conversation.messages.slice(-10).map(
-        (m: { role: string; content: string }) => ({
-          role: m.role as "user" | "assistant",
-          content: m.content,
-        })
-      );
-    }
-  }
+  // Load conversation history only from the conversation already verified
+  // against `_id + requestedBy`. No unscoped re-read.
+  const conversationHistory: { role: "user" | "assistant" | "tool"; content: string; tool_call_id?: string; tool_calls?: unknown[] }[] =
+    (ownedConversation?.messages ?? []).slice(-10).map(
+      (m: { role: string; content: string }) => ({
+        role: m.role as "user" | "assistant",
+        content: m.content,
+      })
+    );
 
   const messages: { role: "user" | "assistant" | "system" | "tool"; content: string; tool_call_id?: string; tool_calls?: unknown[] }[] = [
     { role: "system" as const, content: systemPrompt },
@@ -386,7 +456,7 @@ export async function orchestrateConversation(params: {
   // executeConversationTool as defense in depth. An empty list is safe: the
   // provider adapter omits `tools` when the array is empty.
   const tools = allTools.filter((tool) =>
-    tool?.function?.name ? isAssistantToolAllowed(tool.function.name, params.userRole) : false
+    tool?.function?.name ? isAssistantToolAllowed(tool.function.name, params.userRole, permissions) : false
   );
 
   let responseText: string;
@@ -423,7 +493,7 @@ export async function orchestrateConversation(params: {
           // malformed args
         }
 
-        const toolResult = await executeConversationTool(toolCall.name, args, params.userRole);
+        const toolResult = await executeConversationTool(toolCall.name, args, params.userRole, execCtx);
         toolCallsMade.push(toolResult);
         state = applyToolResult(state, toolCall.name, toolResult);
 
@@ -452,36 +522,50 @@ export async function orchestrateConversation(params: {
         for (const tc of followUp.toolCalls) {
           let a: Record<string, unknown> = {};
           try { a = JSON.parse(tc.arguments); } catch { /* */ }
-          const tr = await executeConversationTool(tc.name, a, params.userRole);
+          const tr = await executeConversationTool(tc.name, a, params.userRole, execCtx);
           toolCallsMade.push(tr);
           state = applyToolResult(state, tc.name, tr);
         }
         toolIterations++;
       }
     }
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "LLM call failed";
-    log("error", "LLM execution failed", { error: msg });
+  } catch {
+    log("error", "LLM execution failed", { error: "Provider request failed" });
     responseText = "I'm having trouble processing your request. Could you please try again?";
   }
 
   // ── Step 9: Save conversation ──────────────────────────────────────
-  let conversationId = params.conversationId || "";
+  let conversationId = params.conversationId?.trim() || "";
 
   try {
-    let conversation;
-    if (conversationId) {
-      conversation = await AgentConversation.findById(conversationId);
+    // reuse the already ownership-verified conversation; atomic `$push` + `$inc`
+    // rechecks `_id + requestedBy` at the write boundary.
+    let conversation = ownedConversation;
+
+    if (!conversation && !(userId && mongoose.isValidObjectId(userId))) {
+      // Anonymous public-intake calls may execute explicitly public tools, but
+      // cannot create an ownerless conversation and then append to it. Skip
+      // conversation persistence; no private data is exposed.
+      return {
+        response: responseText,
+        visitorState: state,
+        toolCallsMade,
+        requiresProject: classified.requiresProject,
+        requiresConfirmation: false,
+        conversationId: "",
+        executionId: null,
+        duration: Date.now() - startTime,
+      };
     }
 
     if (!conversation) {
-      conversation = await AgentConversation.create({
+      const created = await AgentConversation.create({
         agent: agent._id,
         sessionId: conversationId || `conv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         channel: params.channel,
         status: "active",
         visitor: {
-          id: params.userId || "anonymous",
+          id: userId || "anonymous",
           name: state.name || "Anonymous",
           email: state.email || "",
         },
@@ -495,29 +579,44 @@ export async function orchestrateConversation(params: {
           },
         },
         messages: [],
-        requestedBy: params.userId || null,
+        requestedBy: userId,
       });
-      conversationId = conversation._id.toString();
+      conversation = created;
+      conversationId = created._id.toString();
     }
 
-    conversation.messages.push(
-      { role: "user", content: params.message, timestamp: new Date() },
-      { role: "assistant", content: responseText, timestamp: new Date() }
-    );
-    await conversation.save();
+    const persistedConversation = conversation;
+    if (!persistedConversation) throw new ConversationAccessError("not_found");
+
+    let appended = null;
+    try {
+      appended = await appendConversationMessages(
+        persistedConversation._id,
+        { userId, role: userRole, visitorId: userId, allowStaff: false },
+        [
+          { role: "user", content: params.message, timestamp: new Date() },
+          { role: "assistant", content: responseText, timestamp: new Date() },
+        ]
+      );
+    } catch {
+      throw new ConversationAccessError("forbidden");
+    }
+    if (!appended) {
+      throw new ConversationAccessError("forbidden");
+    }
 
     // Save memories (non-blocking)
     captureMemoriesFromMessage(
       agent._id.toString(),
       params.message,
       conversationId,
-      conversation.sessionId
+      persistedConversation.sessionId
     ).catch(() => {});
 
     // Create execution log
     const execution = await AgentExecution.create({
       agent: agent._id,
-      conversation: conversation._id,
+      conversation: persistedConversation._id,
       type: "chat",
       status: "completed",
       requestedBy: params.userId || null,
@@ -563,7 +662,8 @@ export async function orchestrateConversation(params: {
       duration: Date.now() - startTime,
     };
   } catch (error: unknown) {
-    log("error", "Failed to save conversation", { error: String(error) });
+    if (error instanceof ConversationAccessError) throw error;
+    log("error", "Failed to save conversation", { error: "Conversation persistence failed" });
     return {
       response: responseText,
       visitorState: state,
@@ -582,14 +682,20 @@ export async function orchestrateConversation(params: {
 async function executeAction(
   action: string,
   state: VisitorState,
-  params: { channel: string; userId?: string; userRole?: string }
+  params: { channel: string; userId?: string; userRole?: string; permissions?: string[] }
 ): Promise<ToolResult> {
+  // server-resolved identity for tool authorization; never trust `state`/args
+  const execCtx: ToolExecContext = {
+    userId: params.userId ?? null,
+    role: params.userRole ?? null,
+    permissions: params.permissions ?? [],
+  };
   switch (action) {
     case "lookup_user": {
       const args: Record<string, string> = {};
       if (state.email) args.email = state.email;
       if (state.phone) args.phone = state.phone;
-      return executeConversationTool("lookup_user", args, params.userRole);
+      return executeConversationTool("lookup_user", args, params.userRole, execCtx);
     }
     case "create_user": {
       // Only create if lookup didn't find one
@@ -602,13 +708,13 @@ async function executeAction(
         phone: state.phone || "",
         company: state.company || "",
         source: params.channel,
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "lookup_client": {
       const args: Record<string, string> = {};
       if (state.email) args.email = state.email;
       if (state.phone) args.phone = state.phone;
-      return executeConversationTool("lookup_client", args, params.userRole);
+      return executeConversationTool("lookup_client", args, params.userRole, execCtx);
     }
     case "create_client": {
       if (state.clientId) {
@@ -621,7 +727,7 @@ async function executeAction(
         company: state.company || "",
         source: params.channel,
         userId: state.userId || "",
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "create_project_request": {
       if (state.projectRequestId) {
@@ -641,7 +747,7 @@ async function executeAction(
         targetAudience: state.targetAudience || "",
         designStyle: state.designStyle || "",
         integrations: state.integrations.join(", "),
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "create_inquiry": {
       // Don't create duplicate inquiries if we already have one
@@ -662,7 +768,7 @@ async function executeAction(
         source: params.channel === "voice" ? "voice" : "chat",
         estimatedBudget: state.budget || undefined,
         estimatedTimeline: state.timeline || undefined,
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "create_invoice": {
       if (state.invoiceId) {
@@ -676,7 +782,7 @@ async function executeAction(
         amount,
         description: `${state.projectType || "Project"} — ${state.objective || "Custom development"}`,
         projectName: `${(state.projectType || "Project").replace(/-/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase())} for ${state.name || "Client"}`,
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "create_notification": {
       return executeConversationTool("create_notification", {
@@ -684,14 +790,14 @@ async function executeAction(
         message: `New ${state.projectType || "inquiry"} from ${state.name || "visitor"} (${state.email || "no email"}): ${state.objective || "Conversation in progress"}`,
         type: "info",
         link: state.inquiryId ? `/dashboard/crm/inquiries` : undefined,
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     case "delegate_to_agent": {
       return executeConversationTool("delegate_to_agent", {
         agentId: "project-manager",
         message: `Handle project request: ${state.projectType} for ${state.name}. Objective: ${state.objective}. Features: ${state.features.join(", ")}. Budget: ${state.budget || "TBD"}. Timeline: ${state.timeline || "TBD"}.`,
         context: { userId: state.userId, clientId: state.clientId, projectRequestId: state.projectRequestId },
-      }, params.userRole);
+      }, params.userRole, execCtx);
     }
     default:
       return { success: false, toolName: action, data: null, error: `Unknown action: ${action}`, errorCode: "UNKNOWN_ACTION" };

@@ -35,7 +35,12 @@ export async function GET() {
       User.countDocuments(),
       Agent.countDocuments(),
       Invoice.countDocuments(),
-      AgentConversation.countDocuments(),
+      AgentConversation.countDocuments(
+        (await import("@/lib/data-isolation")).applyConversationScope(
+          {},
+          (await import("@/lib/data-isolation")).getDataScope(user)
+        )
+      ),
       ProjectRequest.countDocuments(),
       Project.find()
         .sort({ createdAt: -1 })
@@ -46,7 +51,12 @@ export async function GET() {
         .select("name slug role stats")
         .limit(10)
         .lean(),
-      AgentConversation.find()
+      AgentConversation.find(
+        (await import("@/lib/data-isolation")).applyConversationScope(
+          {},
+          (await import("@/lib/data-isolation")).getDataScope(user)
+        )
+      )
         .sort({ createdAt: -1 })
         .limit(5)
         .select("sessionId channel status outcome messageCount createdAt")

@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
 import Agent from "@/models/agent";
 import AgentConversation from "@/models/agent-conversation";
@@ -11,6 +12,8 @@ import Invoice from "@/models/invoice";
 import connectToDatabase from "@/lib/mongodb";
 import { captureMemoriesFromMessage } from "@/lib/agent-memory";
 import { executeAIRequest } from "@/lib/ai-execution-engine";
+import { getAuthUser } from "@/lib/auth";
+import { appendConversationMessages, canAccessConversation, conversationOwnershipQuery, isValidConversationSessionId, withConversationSessionLock, type ConversationIdentity } from "@/lib/conversation-ownership";
 import { checkRateLimit, getClientIp, RATE_LIMITS, logSecurityEvent, sanitizeString, validateEmail } from "@/lib/security";
 
 interface ConversationState {
@@ -166,12 +169,33 @@ function parseConversationState(messages: { role: string; content: string }[]): 
   return state;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function invalidRequest(message = "Invalid request") {
+  return NextResponse.json({ error: message }, { status: 400 });
+}
+
+function conversationDenied() {
+  return NextResponse.json(
+    { error: "Conversation not found or you do not have access to it" },
+    { status: 403 }
+  );
+}
+
 export async function POST(request: NextRequest) {
   const ip = getClientIp(request);
-  const userAgent = request.headers.get("user-agent") || "unknown";
+  const userAgent = request.headers?.get("user-agent") || "unknown";
 
   try {
-    const rateLimit = checkRateLimit(`master-chat:${ip}`, RATE_LIMITS.MASTER_CHAT.maxRequests, RATE_LIMITS.MASTER_CHAT.windowMs);
+    // Authentication first; identity/role/permissions come only from server session.
+    const user = await getAuthUser();
+    if (!user || typeof user.userId !== "string" || user.userId.length === 0) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateLimit = checkRateLimit(`master-chat:${user.userId}`, RATE_LIMITS.MASTER_CHAT.maxRequests, RATE_LIMITS.MASTER_CHAT.windowMs);
     if (!rateLimit.allowed) {
       await logSecurityEvent({
         type: "rate_limit_triggered",
@@ -190,46 +214,140 @@ export async function POST(request: NextRequest) {
     }
 
     await connectToDatabase();
-    const { message, agentId, sessionId, visitor, context } = await request.json();
 
-    if (!message || !agentId) {
-      return NextResponse.json({ error: "message and agentId are required" }, { status: 400 });
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return invalidRequest("Malformed JSON body");
+    }
+    if (!isRecord(rawBody)) return invalidRequest();
+
+    const message = typeof rawBody.message === "string" ? rawBody.message.trim() : "";
+    const agentId = typeof rawBody.agentId === "string" ? rawBody.agentId.trim() : "";
+
+    if (!message) return invalidRequest("message and agentId are required");
+    if (!agentId || !mongoose.isValidObjectId(agentId)) return invalidRequest("Invalid agentId");
+    if (rawBody.visitor !== undefined && !isRecord(rawBody.visitor)) return invalidRequest("Invalid visitor");
+    if (rawBody.context !== undefined && !isRecord(rawBody.context)) return invalidRequest("Invalid context");
+
+    // Only `context.page`, if supplied, is read; it is not used for identity.
+    const suppliedContext = rawBody.context ?? {};
+    const suppliedPage = (suppliedContext as Record<string, unknown>).page;
+    if (suppliedPage !== undefined && (typeof suppliedPage !== "string" || suppliedPage.length > 500)) {
+      return invalidRequest("Invalid context.page");
     }
 
-    const agent = await Agent.findById(agentId);
+    // `visitor` is accepted only as an object for compatibility; no client fields are trusted.
+    // `sessionId`: absent/empty-by-omission generated; explicitly supplied ids must be valid.
+    const sessionIdSupplied = Object.prototype.hasOwnProperty.call(rawBody, "sessionId") && rawBody.sessionId !== undefined;
+    let chatSessionId: string;
+    if (sessionIdSupplied) {
+      if (typeof rawBody.sessionId !== "string") return invalidRequest("Invalid sessionId");
+      const trimmedSessionId = rawBody.sessionId.trim();
+      if (!isValidConversationSessionId(trimmedSessionId)) return invalidRequest("Invalid sessionId");
+      chatSessionId = trimmedSessionId;
+    } else {
+      chatSessionId = `master-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+
+    let agent;
+    try {
+      agent = await Agent.findById(agentId);
+    } catch {
+      return invalidRequest("Invalid agentId");
+    }
     if (!agent || agent.status !== "active") {
       return NextResponse.json({ error: "Agent not available" }, { status: 404 });
     }
 
-    const chatSessionId = sessionId || `master-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const conversationIdentity: ConversationIdentity = {
+      userId: user.userId,
+      role: user.role ?? null,
+      visitorId: user.userId,
+      allowStaff: false,
+    };
 
-    let conversation = await AgentConversation.findOne({
-      agent: agent._id,
-      sessionId: chatSessionId,
-      status: "active",
-    });
-
-    if (!conversation) {
-      conversation = await AgentConversation.create({
-        agent: agent._id,
-        sessionId: chatSessionId,
-        channel: "website",
-        visitor: visitor || {},
-        context: context || {},
-        startedAt: new Date(),
-        messageCount: 0,
-        tokenUsage: { prompt: 0, completion: 0, total: 0 },
-        cost: 0,
-      });
+    // Server-derived identity/context. Never spread client `visitor` / `context`.
+    let trustedName = user.email?.split("@")[0] || "Visitor";
+    let trustedEmail = user.email || "";
+    let trustedPhone = "";
+    let trustedCompany = "";
+    try {
+      const dbUser = await User.findById(user.userId).select("name email phone company").lean();
+      if (dbUser) {
+        const u = dbUser as { name?: string; email?: string; phone?: string; company?: string };
+        if (typeof u.name === "string" && u.name.trim()) trustedName = u.name.trim();
+        if (!trustedEmail && typeof u.email === "string") trustedEmail = u.email;
+        if (typeof u.phone === "string") trustedPhone = u.phone;
+        if (typeof u.company === "string") trustedCompany = u.company;
+      }
+    } catch {
+      // Session identity remains trusted; profile enrichment is optional.
     }
 
-    conversation.messages.push({
-      role: "user",
-      content: message,
-      timestamp: new Date(),
-    });
-    conversation.messageCount += 1;
+    const trustedVisitor = {
+      id: user.userId,
+      name: trustedName,
+      email: trustedEmail,
+      phone: trustedPhone,
+      company: trustedCompany,
+    };
+    const trustedContext = {
+      page: "",
+      language: "en",
+      metadata: {},
+    };
 
+    // Check across statuses: inactive session ids are never replaced; foreign
+    // or malformed existing references never trigger `create`. Session
+    // lookup+create is serialized per process; cross-instance uniqueness needs
+    // separately verified DB migration.
+    const conversation = await withConversationSessionLock(
+      agent._id.toString(),
+      chatSessionId,
+      async () => {
+        const existing = await AgentConversation.findOne({
+          agent: agent._id,
+          sessionId: chatSessionId,
+        });
+
+        if (existing) {
+          // Reject foreign/inactive/fabricated references; never replace.
+          if (!canAccessConversation(existing, conversationIdentity)) return null;
+          return existing.status === "active" ? existing : null;
+        }
+
+        return AgentConversation.create({
+          agent: agent._id,
+          sessionId: chatSessionId,
+          channel: "website",
+          visitor: {
+            id: trustedVisitor.id,
+            name: trustedVisitor.name,
+            email: trustedVisitor.email,
+          },
+          context: trustedContext,
+          requestedBy: user.userId,
+          startedAt: new Date(),
+          messageCount: 0,
+          tokenUsage: { prompt: 0, completion: 0, total: 0 },
+          cost: 0,
+        });
+      }
+    );
+    if (!conversation) return conversationDenied();
+
+    // Re-check immediately before reading history + shared atomic append.
+    if (!canAccessConversation(conversation, conversationIdentity)) return conversationDenied();
+
+    // `executeAIRequest` is the single conversation writer; don't pre-push or
+    // save a stale in-memory copy. Current user message is added exactly once.
+    const conversationHistory = conversation.messages.slice(-19).map(
+      (m: { role: string; content: string }) => ({ role: m.role as "user" | "assistant", content: m.content })
+    );
+
+    // Ownership was verified before reading history.
     captureMemoriesFromMessage(
       agent._id.toString(),
       message,
@@ -237,27 +355,36 @@ export async function POST(request: NextRequest) {
       chatSessionId
     ).catch(() => {});
 
-    const conversationHistory = conversation.messages.slice(-20).map(
-      (m: { role: string; content: string }) => ({ role: m.role as "user" | "assistant", content: m.content })
-    );
-
-    const state = parseConversationState(conversationHistory);
+    const state = parseConversationState([
+      ...conversationHistory,
+      { role: "user", content: message },
+    ]);
 
     const result = await executeAIRequest({
       message,
       context: {
-        userId: visitor?.userId,
-        userRole: visitor?.role,
-        visitorId: visitor?.id || `visitor-${Date.now()}`,
-        visitorName: visitor?.name || "Visitor",
-        visitorEmail: visitor?.email || "",
+        userId: user.userId,
+        userRole: user.role,
+        visitorId: user.userId,
+        visitorName: trustedVisitor.name,
+        visitorEmail: trustedVisitor.email,
         channel: "website",
         conversationId: conversation._id.toString(),
-        page: context?.page || "",
+        page: trustedContext.page,
+        permissions: user.permissions ?? [],
       },
       conversationHistory,
       agentId,
+      appendConversation: false, // final transformed response persisted once below
     });
+
+    if (!result.success) {
+      const conversationFailure = result.errors.some((e) => e.startsWith("conversation_"));
+      return NextResponse.json(
+        { error: conversationFailure ? "Conversation not found or you do not have access to it" : "AI execution failed" },
+        { status: conversationFailure ? 403 : 500 }
+      );
+    }
 
     let responseText = result.response;
 
@@ -346,8 +473,8 @@ export async function POST(request: NextRequest) {
 
     if (projectData) {
       try {
-        const clientName = (projectData.client as Record<string, string>)?.name || visitor?.name || "";
-        const clientEmail = (projectData.client as Record<string, string>)?.email || visitor?.email || "";
+        const clientName = (projectData.client as Record<string, string>)?.name || trustedVisitor.name || "";
+        const clientEmail = (projectData.client as Record<string, string>)?.email || trustedVisitor.email || "";
 
         if (!clientName || !clientEmail) {
           responseText = `I'd love to create this project for you, but I need a couple of details first:\n\n${!clientName ? "- **Your full name**\n" : ""}${!clientEmail ? "- **Your email address**\n" : ""}\nCould you please provide ${!clientName && !clientEmail ? "these" : "this"} so I can set everything up?`;
@@ -375,7 +502,7 @@ export async function POST(request: NextRequest) {
                 role: "customer",
                 isActive: true,
                 isEmailVerified: false,
-                phone: sanitizeString(pdClient.phone || visitor?.phone || "", 20),
+                phone: sanitizeString(pdClient.phone || trustedVisitor.phone || "", 20),
                 company: sanitizeString(pdClient.company || "", 100),
               });
             }
@@ -386,7 +513,7 @@ export async function POST(request: NextRequest) {
                 user: user._id,
                 name: safeClientName,
                 email: safeClientEmail,
-                phone: sanitizeString(pdClient.phone || visitor?.phone || "", 20),
+                phone: sanitizeString(pdClient.phone || trustedVisitor.phone || "", 20),
                 company: sanitizeString(pdClient.company || "", 100),
                 source: "ai-agent",
                 status: "active",
@@ -537,13 +664,28 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    conversation.messages.push({
-      role: "assistant",
-      content: responseText,
-      timestamp: new Date(),
-    });
-    conversation.messageCount += 1;
-    await conversation.save();
+    // One atomic append for current user + final transformed response.
+    const appended = await appendConversationMessages(
+      conversation._id,
+      conversationIdentity,
+      [
+        { role: "user", content: message, timestamp: new Date() },
+        { role: "assistant", content: responseText, timestamp: new Date() },
+      ]
+    );
+    if (!appended) return conversationDenied();
+
+    if (conversation.outcome === "project-created") {
+      await AgentConversation.findOneAndUpdate(
+        conversationOwnershipQuery(conversation._id, conversationIdentity),
+        {
+          $set: {
+            outcome: "project-created",
+            outcomeDetails: conversation.outcomeDetails ?? {},
+          },
+        }
+      );
+    }
 
     await AgentExecution.create({
       agent: agent._id,
@@ -570,11 +712,10 @@ export async function POST(request: NextRequest) {
       response: responseText,
       conversationId: conversation._id,
       sessionId: chatSessionId,
-      messageCount: conversation.messageCount,
+      messageCount: appended.messageCount,
       state: state.step,
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Master agent chat failed";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Master agent chat failed" }, { status: 500 });
   }
 }

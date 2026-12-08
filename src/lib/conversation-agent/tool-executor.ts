@@ -17,6 +17,7 @@ import { validateToolArgs } from "./tool-registry";
 import { sendEmail, generateInquiryReceivedEmail } from "@/lib/mail";
 import { executeManagementTool } from "@/lib/management-agent-tools";
 import { isAssistantToolAllowed } from "@/lib/capability-access";
+import type { ToolExecContext } from "@/lib/agent-identity";
 
 function success(toolName: string, data: Record<string, unknown>): ToolResult {
   return { success: true, toolName, data, error: null, errorCode: null };
@@ -143,13 +144,16 @@ async function lookupClient(args: Record<string, unknown>): Promise<ToolResult> 
   return success("lookup_client", { found: false });
 }
 
-async function createClient(args: Record<string, unknown>): Promise<ToolResult> {
+async function createClient(args: Record<string, unknown>, ctx: ToolExecContext = {}): Promise<ToolResult> {
   const { valid, missing, sanitized } = validateToolArgs("create_client", args);
   if (!valid) return failure("create_client", `Missing: ${missing.join(", ")}`, "VALIDATION_ERROR");
 
-  const { name, email, phone, company, source, userId } = sanitized as {
-    name: string; email: string; phone?: string; company?: string; source?: string; userId?: string;
+  const { name, email, phone, company, source } = sanitized as {
+    name: string; email: string; phone?: string; company?: string; source?: string;
   };
+  // NOTE: `userId` from model args is NEVER trusted. Client linkage uses the
+  // server-resolved caller identity only.
+  const userId = ctx.userId ?? undefined;
 
   await connectToDatabase();
 
@@ -399,7 +403,7 @@ async function getServiceInfo(args: Record<string, unknown>): Promise<ToolResult
   return success("get_service_info", info);
 }
 
-async function createNotificationTool(args: Record<string, unknown>): Promise<ToolResult> {
+async function createNotificationTool(args: Record<string, unknown>, ctx: ToolExecContext = {}): Promise<ToolResult> {
   const { valid, missing, sanitized } = validateToolArgs("create_notification", args);
   if (!valid) return failure("create_notification", `Missing: ${missing.join(", ")}`, "VALIDATION_ERROR");
 
@@ -412,12 +416,14 @@ async function createNotificationTool(args: Record<string, unknown>): Promise<To
   const Notification = (await import("@/models/notification")).default;
   const UserModel = (await import("@/models/user")).default;
 
+  // `userId` arg is not trusted for targeting; default notify admins + caller.
   let targetUserIds: string[] = [];
   if (userId) {
     targetUserIds = [userId];
   } else {
     const admins = await UserModel.find({ role: { $in: ["super-admin", "admin"] }, isActive: true }).select("_id").lean();
-    targetUserIds = admins.map((a: { _id: { toString(): string } }) => a._id.toString());
+    const adminIds = admins.map((a: { _id: { toString(): string } }) => a._id.toString());
+    targetUserIds = Array.from(new Set([...adminIds, ...(ctx.userId ? [ctx.userId] : [])]));
   }
 
   if (targetUserIds.length === 0) {
@@ -563,7 +569,7 @@ async function createInvoiceTool(args: Record<string, unknown>): Promise<ToolRes
   });
 }
 
-async function delegateToAgent(args: Record<string, unknown>): Promise<ToolResult> {
+async function delegateToAgent(args: Record<string, unknown>, ctx: ToolExecContext = {}): Promise<ToolResult> {
   const { valid, missing, sanitized } = validateToolArgs("delegate_to_agent", args);
   if (!valid) return failure("delegate_to_agent", `Missing: ${missing.join(", ")}`, "VALIDATION_ERROR");
 
@@ -614,15 +620,14 @@ async function delegateToAgent(args: Record<string, unknown>): Promise<ToolResul
       agentRole: agent.role,
       response: result.content,
     });
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Delegation failed";
-    return failure("delegate_to_agent", msg, "EXECUTION_ERROR");
+  } catch {
+    return failure("delegate_to_agent", "Delegation failed", "EXECUTION_ERROR");
   }
 }
 
 // ─── Tool Dispatcher ────────────────────────────────────────────────────────
 
-const TOOL_MAP: Record<string, (args: Record<string, unknown>) => Promise<ToolResult>> = {
+const TOOL_MAP: Record<string, (args: Record<string, unknown>, ctx: ToolExecContext) => Promise<ToolResult>> = {
   lookup_user: lookupUser,
   create_user: createUser,
   lookup_client: lookupClient,
@@ -639,37 +644,50 @@ const TOOL_MAP: Record<string, (args: Record<string, unknown>) => Promise<ToolRe
 /**
  * Execute a conversation tool by name.
  * Returns a verified ToolResult — never assumes success.
- * @param role - The user's role for authorization (e.g., "customer", "admin")
+ * @param role - server-resolved role for authorization (never client-supplied)
+ * @param ctx - server-resolved `userId` + `permissions` (never client-supplied)
  */
 export async function executeConversationTool(
   toolName: string,
   args: Record<string, unknown>,
-  role?: string
+  role?: string,
+  ctx: ToolExecContext = {}
 ): Promise<ToolResult> {
-  // Audience gate (capability-access policy): anonymous visitors may only
-  // execute explicitly public tools — default deny. This runs BEFORE any
-  // handler or management-tool fallback, covering every call path at once.
-  if (!isAssistantToolAllowed(toolName, role)) {
+  // Audience gate (capability-access policy), DENY-BY-DEFAULT, re-checked at
+  // EXECUTION time. `role` + `permissions` MUST be server-resolved; model args
+  // cannot grant authorization or identity.
+  const permissions = ctx.permissions ?? [];
+  if (!isAssistantToolAllowed(toolName, role, permissions)) {
     return failure(
       toolName,
-      "This capability is not available to public visitors. Sign in to use it, or share your request here and our team will follow up.",
+      "This capability is not available to public visitors. Sign in with the required permission to use it, or share your request here and our team will follow up.",
       "ACCESS_DENIED"
     );
   }
 
+  // strip any injected identity/authorization fields from model args
+  const safeArgs = { ...args };
+  delete (safeArgs as Record<string, unknown>)._role;
+  delete (safeArgs as Record<string, unknown>)._userId;
+  delete (safeArgs as Record<string, unknown>).role;
+  delete (safeArgs as Record<string, unknown>).permissions;
+  delete (safeArgs as Record<string, unknown>).userRole;
+  const execCtx: ToolExecContext = { userId: ctx.userId ?? null, role: role ?? null, permissions };
+
   const handler = TOOL_MAP[toolName];
   if (!handler) {
     // Fall back to management tools (blog, product, SEO, security, logging)
-    // Management tools enforce role-based access control internally
+    // Management tools re-check RBAC + tools:execute internally
     try {
-      const result = await executeManagementTool(toolName, args, role);
+      const result = await executeManagementTool(toolName, safeArgs, role, execCtx);
       if (result && typeof result === "object" && "error" in result) {
         const errMsg = (result as { error: string }).error;
-        // Distinguish access denied from other errors
+        // Distinguish access denied from other errors. Access-denied messages
+        // are generated locally; other provider/DB details are not forwarded.
         if (errMsg.startsWith("Access denied")) {
           return failure(toolName, errMsg, "ACCESS_DENIED");
         }
-        return failure(toolName, errMsg, "TOOL_ERROR");
+        return failure(toolName, "Tool execution failed", "TOOL_ERROR");
       }
       return success(toolName, result as Record<string, unknown>);
     } catch {
@@ -678,13 +696,8 @@ export async function executeConversationTool(
   }
 
   try {
-    return await handler(args);
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Tool execution failed";
-    const code = msg.includes("duplicate") ? "DUPLICATE_ERROR"
-      : msg.includes("validation") ? "VALIDATION_ERROR"
-      : msg.includes("timeout") ? "TIMEOUT"
-      : "EXECUTION_ERROR";
-    return failure(toolName, msg, code);
+    return await handler(safeArgs, execCtx);
+  } catch {
+    return failure(toolName, "Tool execution failed", "EXECUTION_ERROR");
   }
 }

@@ -13,6 +13,7 @@ import AgentConversation from "@/models/agent-conversation";
 import ProjectRequest from "@/models/project-request";
 import { getAuthUser } from "@/lib/auth";
 import { requirePermission } from "@/lib/api-middleware";
+import { applyConversationScope, getDataScope } from "@/lib/data-isolation";
 
 export async function GET() {
   try {
@@ -136,7 +137,7 @@ export async function GET() {
         ]).then((result) => result[0]?.total || 0),
         Agent.countDocuments(),
         Agent.countDocuments({ status: "active" }),
-        AgentConversation.countDocuments(),
+        AgentConversation.countDocuments(applyConversationScope({}, getDataScope(user))),
         ProjectRequest.countDocuments(),
         ProjectRequest.countDocuments({ status: { $in: ["collecting", "requirements-gathered"] } }),
         Project.aggregate([

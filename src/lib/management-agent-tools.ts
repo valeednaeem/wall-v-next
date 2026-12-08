@@ -1,5 +1,8 @@
 import { connectToDatabase } from "@/lib/mongodb";
 import type { AgentToolDefinition } from "@/lib/agent-tools";
+import { canExecuteTools, isAnonymousRole, isStaffRole } from "@/lib/agent-identity";
+import { hasPermission } from "@/lib/permissions";
+import type { ToolExecContext } from "@/lib/agent-identity";
 
 // ─── Role-Based Access Control ──────────────────────────────────────────────
 // Maps each tool to the roles allowed to use it.
@@ -50,22 +53,33 @@ export function isClientFacingRole(role: string): boolean {
   return role === "customer" || role === "prospect" || !role;
 }
 
-/** Get management tools allowed for a given role */
-export function getAllowedManagementTools(role?: string): AgentToolDefinition[] {
-  if (!role || role === "super-admin") {
-    return MANAGEMENT_TOOL_DEFINITIONS; // Super-admin gets everything
-  }
-  return MANAGEMENT_TOOL_DEFINITIONS.filter((tool) => {
-    const allowedRoles = TOOL_ACCESS_CONTROL[tool.function.name];
-    return allowedRoles?.includes(role) ?? false;
-  });
+/**
+ * Get management tools allowed for a given role. DENY-BY-DEFAULT.
+ * Anonymous callers get nothing; unknown tools are excluded.
+ */
+export function getAllowedManagementTools(role?: string, permissions: string[] = []): AgentToolDefinition[] {
+  if (isAnonymousRole(role)) return [];
+  const isSuper = role === "super-admin" || hasPermission(permissions ?? [], "*");
+  if (isSuper) return MANAGEMENT_TOOL_DEFINITIONS;
+  return MANAGEMENT_TOOL_DEFINITIONS.filter((tool) => isToolAllowed(tool.function.name, role, permissions));
 }
 
-/** Check if a specific tool is allowed for a role */
-export function isToolAllowed(toolName: string, role?: string): boolean {
-  if (!role || role === "super-admin") return true;
+/**
+ * Check if a specific tool is allowed for a role. DENY-BY-DEFAULT.
+ * - Anonymous → false.
+ * - Unknown tool (not in TOOL_ACCESS_CONTROL) → false.
+ * - super-admin / `*` → true.
+ * - Otherwise explicit `TOOL_ACCESS_CONTROL[toolName].includes(role)`.
+ * `tools:execute` + `canExecuteTools` are enforced separately in `executeManagementTool`.
+ */
+export function isToolAllowed(toolName: string, role?: string, permissions: string[] = []): boolean {
+  if (!toolName || !toolName.trim()) return false;
+  if (isAnonymousRole(role)) return false;
+  if (!isStaffRole(role)) return false; // ordinary customers cannot run internal management tools
   const allowedRoles = TOOL_ACCESS_CONTROL[toolName];
-  return allowedRoles?.includes(role) ?? false;
+  if (!allowedRoles) return false; // deny-by-default for unknown tools
+  if (role === "super-admin" || hasPermission(permissions ?? [], "*")) return true;
+  return allowedRoles.includes(role as string);
 }
 
 // ─── Management Agent Tool Definitions ───────────────────────────────────────
@@ -1182,15 +1196,25 @@ async function executeGenerateImageVariants(args: Record<string, unknown>) {
 export async function executeManagementTool(
   toolName: string,
   args: Record<string, unknown>,
-  role?: string
+  role?: string,
+  ctx: ToolExecContext = {}
 ): Promise<unknown> {
-  // Authorization check
-  if (!isToolAllowed(toolName, role)) {
-    return { error: `Access denied: ${toolName} is not available for role "${role || "guest"}"` };
+  // Authorization check (deny-by-default), re-checked at EXECUTION time,
+  // not only when advertising tools. `role` + `permissions` are server-resolved.
+  const permissions = ctx.permissions ?? [];
+  if (!isToolAllowed(toolName, role, permissions)) {
+    return { error: `Access denied: ${toolName} is not available for role "${role || "guest"}"`, code: "ACCESS_DENIED" };
+  }
+  // Require explicit tool-execution capability (super-admin/admin OR `tools:execute` OR `*`).
+  if (!canExecuteTools(role, permissions)) {
+    return { error: `Access denied: insufficient permission to execute ${toolName}`, code: "ACCESS_DENIED" };
   }
 
-  // Inject role for client-facing filtering (read tools only)
-  const enrichedArgs = { ...args, _role: role };
+  // Inject role for client-facing filtering (read tools only). Never trust args._role.
+  const safeArgs = { ...args };
+  delete (safeArgs as Record<string, unknown>)._role;
+  delete (safeArgs as Record<string, unknown>)._userId;
+  const enrichedArgs = { ...safeArgs, _role: role, _userId: ctx.userId ?? null };
 
   switch (toolName) {
     // Blog

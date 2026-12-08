@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
 import { checkRateLimit, getClientIp } from "@/lib/security";
-import { orchestrateConversation, createVisitorState } from "@/lib/conversation-agent";
+import { orchestrateConversation, createVisitorState, ConversationAccessError } from "@/lib/conversation-agent";
 
 /**
  * POST /api/ai/execute
@@ -67,8 +67,10 @@ export async function POST(request: NextRequest) {
       conversationId,
       visitorState: state,
       channel: channel || "chat",
+      // identity + permissions resolved server-side only; body cannot assert them
       userId: user?.userId,
       userRole: user?.role,
+      permissions: user?.permissions ?? [],
       page,
     });
 
@@ -88,8 +90,15 @@ export async function POST(request: NextRequest) {
       requiresConfirmation: result.requiresConfirmation,
     });
   } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Execution failed";
-    console.error("[AI Execute] Error:", msg);
-    return NextResponse.json({ error: msg }, { status: 500 });
+    if (error instanceof ConversationAccessError) {
+      const status = error.reason === "malformed" || error.reason === "missing" ? 400 : 403;
+      // fail safely: do not leak whether another user's conversation exists
+      return NextResponse.json(
+        { success: false, error: "Conversation not found or you do not have access to it" },
+        { status }
+      );
+    }
+    console.error("[AI Execute] Error");
+    return NextResponse.json({ error: "Execution failed" }, { status: 500 });
   }
 }

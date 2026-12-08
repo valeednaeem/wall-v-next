@@ -63,7 +63,7 @@ export function WallVChat({ channel = "chat", className }: { channel?: string; c
         credentials: "include",
         body: JSON.stringify({
           message: text,
-          conversationId: state.conversationId,
+          conversationId: state.conversationId || undefined,
           channel,
           page: window.location.href,
         }),

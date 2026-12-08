@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
 import AgentConversation from "@/models/agent-conversation";
 import connectToDatabase from "@/lib/mongodb";
-import { getDataScope, applyUserScope } from "@/lib/data-isolation";
+import { getDataScope, applyConversationScope } from "@/lib/data-isolation";
 
 export async function GET(request: NextRequest) {
   try {
@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
     if (status) query.status = status;
     if (channel) query.channel = channel;
 
-    query = applyUserScope(query, scope, "requestedBy");
+    query = applyConversationScope(query, scope);
 
     const [conversations, total] = await Promise.all([
       AgentConversation.find(query)
@@ -39,8 +39,7 @@ export async function GET(request: NextRequest) {
       conversations,
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to fetch conversations";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to fetch conversations" }, { status: 500 });
   }
 }

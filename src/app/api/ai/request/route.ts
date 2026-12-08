@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
 import connectToDatabase from "@/lib/mongodb";
@@ -6,6 +7,7 @@ import AgentConversation from "@/models/agent-conversation";
 import AgentExecution from "@/models/agent-execution";
 import { classifyRequest, resolveCapabilities } from "@/lib/capability-registry";
 import { resolveAgents } from "@/lib/agent-resolver";
+import { appendConversationMessages, ConversationOwnershipError, withConversationSessionLock } from "@/lib/conversation-ownership";
 
 export async function POST(request: NextRequest) {
   try {
@@ -50,28 +52,50 @@ export async function POST(request: NextRequest) {
     };
 
     let conversation = null;
-    if (resolution.success && resolution.primaryAgent) {
-      conversation = await AgentConversation.create({
-        agent: resolution.primaryAgent.agentId,
-        sessionId: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        channel: channel || "website",
-        status: "active",
-        visitor: visitorInfo,
-        requestedBy: user?.userId || null,
-        context: {
-          page: context?.page || "/ai-request",
-          referrer: context?.referrer || "",
-          language: context?.language || "en",
-          metadata: {
-            requestType: classified.requestType,
-            capabilityId: primaryCapability.id,
-            confidence: classified.confidence,
-          },
-        },
-        messages: [
-          { role: "user", content: message, timestamp: new Date() },
-        ],
-      });
+    const conversationOwner = typeof user?.userId === "string" ? user.userId.trim() : "";
+    const canCreateOwnedConversation =
+      !!conversationOwner && mongoose.isValidObjectId(conversationOwner);
+    if (resolution.success && resolution.primaryAgent && canCreateOwnedConversation) {
+      const conversationSessionId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const conversationAgentId = resolution.primaryAgent.agentId.toString();
+      conversation = await withConversationSessionLock(
+        conversationAgentId,
+        conversationSessionId,
+        async () => {
+          const existing = await AgentConversation.findOne({ agent: resolution.primaryAgent?.agentId, sessionId: conversationSessionId });
+          if (existing) throw new ConversationOwnershipError("Conversation session conflict");
+          return AgentConversation.create({
+            agent: resolution.primaryAgent?.agentId,
+            sessionId: conversationSessionId,
+            channel: channel || "website",
+            status: "active",
+            visitor: visitorInfo,
+            requestedBy: conversationOwner,
+            context: {
+              page: context?.page || "/ai-request",
+              referrer: context?.referrer || "",
+              language: context?.language || "en",
+              metadata: {
+                requestType: classified.requestType,
+                capabilityId: primaryCapability.id,
+                confidence: classified.confidence,
+              },
+            },
+            messages: [],
+            messageCount: 0,
+          });
+        }
+      );
+
+      if (conversation) {
+        const appended = await appendConversationMessages(
+          conversation._id,
+          { userId: conversationOwner, role: user?.role, visitorId: conversationOwner, allowStaff: false },
+          [{ role: "user", content: message, timestamp: new Date() }]
+        );
+        if (!appended) throw new ConversationOwnershipError();
+        conversation = appended;
+      }
     }
 
     const execution = conversation && resolution.primaryAgent ? await AgentExecution.create({
@@ -79,7 +103,7 @@ export async function POST(request: NextRequest) {
       conversation: conversation._id,
       type: "skill-invoke",
       status: "pending",
-      requestedBy: user?.userId || null,
+      requestedBy: conversationOwner,
       input: {
         message,
         skillId: primaryCapability.id,
@@ -145,8 +169,10 @@ export async function POST(request: NextRequest) {
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Request processing failed";
-    return NextResponse.json({ error: message }, { status: 500 });
+    if (error instanceof ConversationOwnershipError) {
+      return NextResponse.json({ error: "Conversation not found or you do not have access to it" }, { status: 403 });
+    }
+    return NextResponse.json({ error: "Request processing failed" }, { status: 500 });
   }
 }
 
@@ -169,8 +195,7 @@ export async function GET() {
       categories: [...new Set(CAPABILITY_REGISTRY.map((c) => c.category))],
       totalCapabilities: CAPABILITY_REGISTRY.length,
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to fetch capabilities";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to fetch capabilities" }, { status: 500 });
   }
 }

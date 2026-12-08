@@ -49,8 +49,10 @@ export async function POST(request: NextRequest) {
     const result = await processRequest({
       message: message.trim(),
       context: {
+        // identity + permissions resolved server-side only
         userId: user?.userId,
         userRole: user?.role,
+        permissions: user?.permissions ?? [],
         visitorId: user?.userId || `visitor-${Date.now()}`,
         visitorName: user?.email?.split("@")[0] || "Visitor",
         visitorEmail: user?.email || "",
@@ -157,8 +159,7 @@ export async function POST(request: NextRequest) {
       projectId,
       requiresConfirmation: result.requiresConfirmation,
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Chat failed";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Chat failed" }, { status: 500 });
   }
 }

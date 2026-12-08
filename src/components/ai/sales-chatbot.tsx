@@ -155,7 +155,7 @@ export function SalesChatbot() {
         body: JSON.stringify({
           message: textToUse.trim(),
           channel: "website",
-          conversationId: convId,
+          conversationId: convId || undefined,
           visitorState: visitorState,
           page: window.location.href,
         }),

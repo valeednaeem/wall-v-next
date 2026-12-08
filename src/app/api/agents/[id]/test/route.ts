@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthUser } from "@/lib/auth";
+import { hasPermission, PERMISSIONS } from "@/lib/permissions";
 import Agent from "@/models/agent";
 import AgentConversation from "@/models/agent-conversation";
 import AgentExecution from "@/models/agent-execution";
 import AgentMemory from "@/models/agent-memory";
 import connectToDatabase from "@/lib/mongodb";
 import { runAgentWithTools } from "@/lib/agent-tools";
+import { appendConversationMessages, canAccessConversation, isValidConversationSessionId, withConversationSessionLock } from "@/lib/conversation-ownership";
 import { findMatchingSkills, buildSkillContext, trackSkillUsage } from "@/lib/agent-skills";
 
 export async function POST(
@@ -15,49 +17,61 @@ export async function POST(
   try {
     const user = await getAuthUser();
     if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (!hasPermission(user.permissions || [], PERMISSIONS.AGENTS_EDIT)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
 
     await connectToDatabase();
     const { id } = await params;
-    const { message, sessionId } = await request.json();
+    const body: unknown = await request.json();
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+    }
+    const { message, sessionId } = body as { message?: unknown; sessionId?: unknown };
 
-    if (!message) {
+    if (typeof message !== "string" || message.trim().length === 0) {
       return NextResponse.json({ error: "Message is required" }, { status: 400 });
+    }
+    if (sessionId !== undefined && (typeof sessionId !== "string" || !isValidConversationSessionId(sessionId))) {
+      return NextResponse.json({ error: "Invalid sessionId" }, { status: 400 });
     }
 
     const agent = await Agent.findById(id);
     if (!agent) return NextResponse.json({ error: "Agent not found" }, { status: 404 });
 
-    const testSessionId = sessionId || `test-${Date.now()}`;
+    const testSessionId = typeof sessionId === "string" && sessionId.trim()
+      ? sessionId.trim()
+      : `test-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-    // Create or get conversation
-    let conversation = await AgentConversation.findOne({
-      agent: agent._id,
-      sessionId: testSessionId,
-      status: "active",
-    });
+    // Create or get conversation; check all statuses + serialize per process.
+    const conversationIdentity = { userId: user.userId, role: user.role, visitorId: user.userId, allowStaff: true };
+    const conversation = await withConversationSessionLock(
+      agent._id.toString(),
+      testSessionId,
+      async () => {
+        const existing = await AgentConversation.findOne({ agent: agent._id, sessionId: testSessionId });
+        if (existing) {
+          // conversation ownership + inactive checks; never replace.
+          if (!canAccessConversation(existing, conversationIdentity)) return null;
+          return existing.status === "active" ? existing : null;
+        }
+        return AgentConversation.create({
+          agent: agent._id,
+          sessionId: testSessionId,
+          channel: "dashboard",
+          context: { language: "en" },
+          visitor: { id: user.userId, name: user.email },
+          requestedBy: user.userId,
+          startedAt: new Date(),
+          messageCount: 0,
+          tokenUsage: { prompt: 0, completion: 0, total: 0 },
+          cost: 0,
+        });
+      }
+    );
+    if (!conversation) return NextResponse.json({ error: "Conversation not found or you do not have access to it" }, { status: 403 });
 
-    if (!conversation) {
-      conversation = await AgentConversation.create({
-        agent: agent._id,
-        sessionId: testSessionId,
-        channel: "dashboard",
-        context: { language: "en" },
-        visitor: { id: user.userId, name: user.email },
-        startedAt: new Date(),
-        messageCount: 0,
-        tokenUsage: { prompt: 0, completion: 0, total: 0 },
-        cost: 0,
-      });
-    }
-
-    // Add user message
-    conversation.messages.push({
-      role: "user",
-      content: message,
-      timestamp: new Date(),
-    });
-    conversation.messageCount += 1;
-    await conversation.save();
+    // Shared atomic append; current message + assistant are persisted once.
 
     // Create execution
     const execution = await AgentExecution.create({
@@ -75,7 +89,7 @@ export async function POST(
     });
 
     // Build context for AI response
-    const conversationHistory = conversation.messages.slice(-20).map(
+    const conversationHistory = conversation.messages.slice(-19).map(
       (m: { role: string; content: string }) => ({ role: m.role, content: m.content })
     );
 
@@ -130,23 +144,27 @@ ${memoryContext ? `Relevant memories:\n${memoryContext}` : ""}`;
     // Run agent with tool-calling loop
     const { response: responseText, toolCalls } = await runAgentWithTools({
       systemPrompt: fullSystemPrompt,
-      messages: conversationHistory,
+      messages: [...conversationHistory, { role: "user", content: message }],
       model: agent.aiModel || "gpt-4o",
       temperature: agent.temperature || 0.7,
       maxTokens: agent.maxTokens || 2048,
+      // server-resolved identity for tool authorization
+      userRole: user.role,
+      userId: user.userId,
+      permissions: user.permissions ?? [],
     });
 
     const duration = Date.now() - startTime;
 
-    // Add assistant message
-    conversation.messages.push({
-      role: "assistant",
-      content: responseText,
-      timestamp: new Date(),
-      tokenCount: 0,
-    });
-    conversation.messageCount += 1;
-    await conversation.save();
+    const appended = await appendConversationMessages(
+      conversation._id,
+      { userId: user.userId, role: user.role, visitorId: user.userId, allowStaff: true },
+      [
+        { role: "user", content: message, timestamp: new Date() },
+        { role: "assistant", content: responseText, timestamp: new Date() },
+      ]
+    );
+    if (!appended) return NextResponse.json({ error: "Conversation not found or you do not have access to it" }, { status: 403 });
 
     // Update execution
     execution.status = "completed";
@@ -166,7 +184,7 @@ ${memoryContext ? `Relevant memories:\n${memoryContext}` : ""}`;
       conversation: {
         id: conversation._id,
         sessionId: testSessionId,
-        messageCount: conversation.messageCount,
+        messageCount: appended.messageCount,
       },
       execution: {
         id: execution._id,
@@ -175,8 +193,7 @@ ${memoryContext ? `Relevant memories:\n${memoryContext}` : ""}`;
       },
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to test agent";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to test agent" }, { status: 500 });
   }
 }

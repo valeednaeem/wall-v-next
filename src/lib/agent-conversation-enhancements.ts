@@ -396,13 +396,32 @@ export function parseSatisfactionResponse(
 export async function saveSatisfaction(
   conversationId: string,
   score: number,
-  feedback?: string
+  feedback: string | undefined,
+  identity: import("@/lib/conversation-ownership").ConversationIdentity
 ): Promise<void> {
+  const {
+    conversationOwnershipQuery,
+    ConversationOwnershipError,
+    isMalformedConversationId,
+  } = await import("@/lib/conversation-ownership");
+
+  if (!identity || typeof identity.userId !== "string" || identity.userId.trim().length === 0) {
+    throw new ConversationOwnershipError();
+  }
+  if (isMalformedConversationId(identity.userId)) throw new ConversationOwnershipError();
+  if (isMalformedConversationId(conversationId)) throw new ConversationOwnershipError();
+  if (!Number.isInteger(score) || score < 1 || score > 5) {
+    throw new Error("Invalid satisfaction score");
+  }
+  if (feedback !== undefined && (typeof feedback !== "string" || feedback.length > 10_000)) {
+    throw new Error("Invalid satisfaction feedback");
+  }
+
   await connectToDatabase();
   const AgentConversation = (await import("@/models/agent-conversation")).default;
 
-  await AgentConversation.updateOne(
-    { _id: conversationId },
+  const result = await AgentConversation.updateOne(
+    conversationOwnershipQuery(conversationId, identity),
     {
       $set: {
         "satisfaction.score": score,
@@ -411,4 +430,6 @@ export async function saveSatisfaction(
       },
     }
   );
+
+  if (result.acknowledged !== true || result.matchedCount !== 1) throw new ConversationOwnershipError();
 }

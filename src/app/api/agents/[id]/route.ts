@@ -6,6 +6,7 @@ import AgentConversation from "@/models/agent-conversation";
 import AgentExecution from "@/models/agent-execution";
 import connectToDatabase from "@/lib/mongodb";
 import { invalidateAgentConfig } from "@/lib/agent-registry";
+import { applyConversationScope, getDataScope } from "@/lib/data-isolation";
 
 export async function GET(
   request: NextRequest,
@@ -29,9 +30,11 @@ export async function GET(
 
     if (!agent) return NextResponse.json({ error: "Agent not found" }, { status: 404 });
 
-    const conversations = await AgentConversation.countDocuments({ agent: agent._id });
+    const scope = getDataScope(user);
+    const conversationScope = applyConversationScope({ agent: agent._id }, scope);
+    const conversations = await AgentConversation.countDocuments(conversationScope);
     const executions = await AgentExecution.countDocuments({ agent: agent._id });
-    const recentConversations = await AgentConversation.find({ agent: agent._id })
+    const recentConversations = await AgentConversation.find(conversationScope)
       .sort({ createdAt: -1 })
       .limit(10)
       .select("sessionId channel status outcome sentiment startedAt messageCount");
@@ -44,9 +47,8 @@ export async function GET(
         recentConversations,
       },
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to fetch agent";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to fetch agent" }, { status: 500 });
   }
 }
 
@@ -87,9 +89,8 @@ export async function PUT(
     invalidateAgentConfig(id);
 
     return NextResponse.json({ agent });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to update agent";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to update agent" }, { status: 500 });
   }
 }
 
@@ -117,8 +118,7 @@ export async function DELETE(
     await Agent.findByIdAndDelete(id);
 
     return NextResponse.json({ message: "Agent deleted" });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to delete agent";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to delete agent" }, { status: 500 });
   }
 }

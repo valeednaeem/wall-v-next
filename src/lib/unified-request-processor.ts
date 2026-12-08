@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import connectToDatabase from "@/lib/mongodb";
 import Agent from "@/models/agent";
 import AgentConversation from "@/models/agent-conversation";
@@ -6,10 +7,13 @@ import AgentSkill from "@/models/agent-skill";
 import { classifyRequest, resolveCapabilities, type ClassifiedRequest, type CapabilityDefinition } from "@/lib/capability-registry";
 import { resolveAgents, type ResolvedAgent } from "@/lib/agent-resolver";
 import { runAgentWithTools } from "@/lib/agent-tools";
+import { appendConversationMessages, conversationOwnershipQuery, isMalformedConversationId, loadOwnedConversation } from "@/lib/conversation-ownership";
 
 export interface RequestContext {
   userId?: string;
   userRole?: string;
+  /** server-resolved permissions; never client-supplied */
+  permissions?: string[];
   visitorId?: string;
   visitorName?: string;
   visitorEmail?: string;
@@ -149,6 +153,27 @@ function isConfirmationResponse(message: string): boolean {
   return ["yes", "confirm", "confirmed", "looks good", "that's correct", "go ahead", "proceed", "approve", "approved", "ok", "okay", "yep", "sure", "sounds good"].some((w) => lower === w || lower.startsWith(w));
 }
 
+function conversationFailure(
+  classified: ClassifiedRequest,
+  primaryCapability: CapabilityDefinition | null,
+  reason: string
+): ProcessRequestResult {
+  return {
+    success: false,
+    response: "Conversation not found or you do not have access to it.",
+    classified,
+    capability: primaryCapability,
+    agent: null,
+    conversationId: "",
+    executionId: null,
+    requirements: null,
+    projectCreated: false,
+    projectId: null,
+    requiresConfirmation: false,
+    error: `conversation_${reason}`,
+  };
+}
+
 export async function processRequest(input: ProcessRequestInput): Promise<ProcessRequestResult> {
   try {
     await connectToDatabase();
@@ -169,13 +194,35 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
     }
 
     let conversation = null;
-    const sessionId = input.context.conversationId || `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const conversationIdSupplied =
+      Object.prototype.hasOwnProperty.call(input.context, "conversationId") &&
+      input.context.conversationId !== undefined;
+    const rawConversationId: unknown = input.context.conversationId;
+    const sessionId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    if (input.context.conversationId) {
-      conversation = await AgentConversation.findById(input.context.conversationId);
+    // Conversation ownership: a supplied id must reference an existing active
+    // conversation owned by this caller; fail safely otherwise (no append).
+    // Omission alone permits generated session + conversation ids.
+    if (conversationIdSupplied) {
+      if (typeof rawConversationId !== "string" || isMalformedConversationId(rawConversationId)) {
+        return conversationFailure(classified, primaryCapability, "malformed");
+      }
+      const conversationId = rawConversationId.trim();
+      const access = await loadOwnedConversation(conversationId, {
+        userId: input.context.userId ?? null,
+        role: input.context.userRole ?? null,
+        visitorId: input.context.userId ?? input.context.visitorId ?? null,
+        allowStaff: false,
+      });
+      if (!access.ok) return conversationFailure(classified, primaryCapability, access.reason);
+      conversation = access.conversation;
     }
 
-    if (!conversation && resolution?.primaryAgent) {
+    const conversationOwner = typeof input.context.userId === "string" ? input.context.userId.trim() : "";
+    const canCreateOwnedConversation =
+      !!conversationOwner && mongoose.isValidObjectId(conversationOwner);
+
+    if (!conversation && !conversationIdSupplied && resolution?.primaryAgent && canCreateOwnedConversation) {
       conversation = await AgentConversation.create({
         agent: resolution.primaryAgent.agentId,
         sessionId,
@@ -195,18 +242,12 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
           },
         },
         messages: [],
-        requestedBy: input.context.userId || null,
+        requestedBy: conversationOwner,
       });
     }
 
-    if (conversation) {
-      conversation.messages.push({
-        role: "user",
-        content: input.message,
-        timestamp: new Date(),
-      });
-      await conversation.save();
-    }
+    // Single shared atomic conversation writer. User + assistant are
+    // appended together after execution; no stale in-memory saves.
 
     let executionId: string | null = null;
     let response = "";
@@ -228,8 +269,10 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
             requirements.step = Math.min(existingState.step + 1, GATHERING_STEPS.length - 1);
           }
           if (conversation) {
-            (conversation.context.metadata as Record<string, unknown>).gatheringState = requirements;
-            await conversation.save();
+            await AgentConversation.findOneAndUpdate(
+              conversationOwnershipQuery(conversation._id, { userId: input.context.userId ?? null, role: input.context.userRole ?? null, visitorId: input.context.visitorId ?? input.context.userId ?? null }),
+              { $set: { "context.metadata.gatheringState": requirements } }
+            );
           }
 
           if (requirements.isComplete && !requirements.confirmedByClient) {
@@ -283,8 +326,10 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
           requirements = { ...requirements, ...updates };
 
           if (conversation) {
-            (conversation.context.metadata as Record<string, unknown>).gatheringState = requirements;
-            await conversation.save();
+            await AgentConversation.findOneAndUpdate(
+              conversationOwnershipQuery(conversation._id, { userId: input.context.userId ?? null, role: input.context.userRole ?? null, visitorId: input.context.visitorId ?? input.context.userId ?? null }),
+              { $set: { "context.metadata.gatheringState": requirements } }
+            );
           }
 
           if (requirements.projectType) {
@@ -307,18 +352,25 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
             model: agent.aiModel || "gpt-4o",
             temperature: agent.temperature || 0.7,
             maxTokens: agent.maxTokens || 2048,
+            // server-resolved identity for tool authorization
+            userRole: input.context.userRole,
+            userId: input.context.userId,
+            permissions: input.context.permissions ?? [],
           });
 
           response = result.response;
         }
 
         if (conversation) {
-          conversation.messages.push({
-            role: "assistant",
-            content: response,
-            timestamp: new Date(),
-          });
-          await conversation.save();
+          const appended = await appendConversationMessages(
+            conversation._id,
+            { userId: input.context.userId ?? null, role: input.context.userRole ?? null, visitorId: input.context.visitorId ?? input.context.userId ?? null, allowStaff: false },
+            [
+              { role: "user", content: input.message, timestamp: new Date() },
+              { role: "assistant", content: response, timestamp: new Date() },
+            ]
+          );
+          if (!appended) throw new Error("Conversation append failed");
         }
 
         const execution = await AgentExecution.create({
@@ -360,15 +412,14 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
       classified,
       capability: primaryCapability,
       agent: resolution?.primaryAgent || null,
-      conversationId: conversation?._id.toString() || sessionId,
+      conversationId: conversation?._id.toString() || "",
       executionId,
       requirements,
       projectCreated,
       projectId,
       requiresConfirmation,
     };
-  } catch (error: unknown) {
-    const msg = error instanceof Error ? error.message : "Processing failed";
+  } catch {
     return {
       success: false,
       response: "I'm sorry, something went wrong. Please try again.",
@@ -381,7 +432,7 @@ export async function processRequest(input: ProcessRequestInput): Promise<Proces
       projectCreated: false,
       projectId: null,
       requiresConfirmation: false,
-      error: msg,
+      error: "Conversation processing failed",
     };
   }
 }

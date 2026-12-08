@@ -3,7 +3,7 @@ import { getAuthUser } from "@/lib/auth";
 import connectToDatabase from "@/lib/mongodb";
 import AgentConversation from "@/models/agent-conversation";
 import AgentExecution from "@/models/agent-execution";
-import { getDataScope, applyUserScope, filterSensitiveFields } from "@/lib/data-isolation";
+import { getDataScope, applyConversationScope, applyUserScope, filterSensitiveFields } from "@/lib/data-isolation";
 
 export async function GET(request: NextRequest) {
   try {
@@ -38,7 +38,7 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    const query = applyUserScope({}, scope, "requestedBy");
+    const query = applyConversationScope({}, scope);
     const [conversations, total] = await Promise.all([
       AgentConversation.find(query)
         .populate("agent", "name slug role division avatar")
@@ -54,8 +54,7 @@ export async function GET(request: NextRequest) {
       conversations: conversations.map((c) => filterSensitiveFields(c, user.role)),
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
     });
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Failed to fetch history";
-    return NextResponse.json({ error: message }, { status: 500 });
+  } catch {
+    return NextResponse.json({ error: "Failed to fetch history" }, { status: 500 });
   }
 }
